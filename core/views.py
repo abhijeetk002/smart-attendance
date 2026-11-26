@@ -1,0 +1,550 @@
+import json
+from datetime import timedelta
+
+from django.contrib import messages
+from django.contrib.auth import authenticate, login, logout
+from django.contrib.auth.decorators import login_required
+from django.db import IntegrityError
+from django.db.models import Count, Q
+from django.http import JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
+from django.views.decorators.http import require_POST
+
+from .decorators import role_required
+from .forms import (
+    AdminUserCreateForm,
+    AdminUserEditForm,
+    LeaveApplyForm,
+    LoginForm,
+    RegisterForm,
+    SessionStartForm,
+    SystemSettingForm,
+)
+from .models import Attendance, AuditLog, ClassSession, LeaveRequest, SystemSetting, User
+from .utils import QR_GRACE_SECONDS, haversine_m, new_qr_token, seed_demo_data
+
+
+def _redirect_by_role(user: User):
+    if user.role == User.ROLE_ADMIN:
+        return redirect("admin_dashboard")
+    if user.role == User.ROLE_TEACHER:
+        return redirect("teacher_dashboard")
+    return redirect("student_dashboard")
+
+
+def home(request):
+    if not request.user.is_authenticated:
+        return redirect("login")
+    return _redirect_by_role(request.user)
+
+
+# =====================================================================
+#  AUTH VIEWS
+# =====================================================================
+def login_view(request):
+    if request.user.is_authenticated:
+        return _redirect_by_role(request.user)
+
+    form = LoginForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        email = form.cleaned_data["email"].strip().lower()
+        password = form.cleaned_data["password"]
+        existing = User.objects.filter(email=email).first()
+        if existing and not existing.is_active:
+            messages.error(request, "Your account is suspended. Contact the administrator.")
+        else:
+            user = authenticate(request, username=email, password=password)
+            if user is not None:
+                login(request, user)
+                return _redirect_by_role(user)
+            messages.error(request, "Invalid email or password.")
+
+    return render(request, "core/login.html", {"form": form})
+
+
+def register_view(request):
+    if request.user.is_authenticated:
+        return _redirect_by_role(request.user)
+
+    form = RegisterForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        user = form.save(commit=False)
+        user.email = form.cleaned_data["email"]
+        user.set_password(form.cleaned_data["password"])
+        user.save()
+        login(request, user)
+        messages.success(request, f"Welcome, {user.full_name}! Account created.")
+        return _redirect_by_role(user)
+
+    return render(request, "core/register.html", {"form": form})
+
+
+@require_POST
+def logout_view(request):
+    logout(request)
+    messages.info(request, "You have been logged out.")
+    return redirect("login")
+
+
+@require_POST
+def seed_demo_view(request):
+    created = seed_demo_data()
+    if created:
+        messages.success(request, f"Created demo accounts: {', '.join(created)}")
+    else:
+        messages.info(request, "All demo accounts are already ready.")
+    return redirect("login")
+
+
+# =====================================================================
+#  ADMIN CONTROL CENTER (Create & Handle Students & Teachers First)
+# =====================================================================
+def _admin_stats_context():
+    return {
+        "stat_students": User.objects.filter(role=User.ROLE_STUDENT).count(),
+        "stat_teachers": User.objects.filter(role=User.ROLE_TEACHER).count(),
+        "stat_admins": User.objects.filter(role=User.ROLE_ADMIN).count(),
+        "stat_live_sessions": ClassSession.objects.filter(is_active=True).count(),
+        "stat_attendance": Attendance.objects.count(),
+        "stat_pending_leaves": LeaveRequest.objects.filter(status=LeaveRequest.STATUS_PENDING).count(),
+        "stat_failed_logs": AuditLog.objects.filter(success=False).count(),
+    }
+
+
+@role_required(User.ROLE_ADMIN)
+def admin_dashboard(request):
+    create_form = AdminUserCreateForm(request.POST or None)
+    if request.method == "POST" and create_form.is_valid():
+        new_user = create_form.save(commit=False)
+        new_user.email = create_form.cleaned_data["email"]
+        new_user.set_password(create_form.cleaned_data["password"])
+        if new_user.role == User.ROLE_ADMIN:
+            new_user.is_staff = True
+            new_user.is_superuser = True
+        new_user.save()
+        messages.success(request, f"Created {new_user.get_role_display()} account for {new_user.full_name}.")
+        return redirect("admin_dashboard")
+
+    role_filter = request.GET.get("role", "")
+    search_q = request.GET.get("q", "").strip()
+
+    users_qs = User.objects.annotate(
+        sessions_count=Count("sessions", distinct=True),
+        attendance_count=Count("attendances", distinct=True),
+    ).order_by("-id")
+
+    if role_filter in {User.ROLE_STUDENT, User.ROLE_TEACHER, User.ROLE_ADMIN}:
+        users_qs = users_qs.filter(role=role_filter)
+    if search_q:
+        users_qs = users_qs.filter(
+            Q(full_name__icontains=search_q)
+            | Q(email__icontains=search_q)
+            | Q(identifier__icontains=search_q)
+            | Q(department__icontains=search_q)
+        )
+
+    context = {
+        **_admin_stats_context(),
+        "create_form": create_form,
+        "users": users_qs,
+        "role_filter": role_filter,
+        "search_q": search_q,
+    }
+    return render(request, "core/admin_dashboard.html", context)
+
+
+@role_required(User.ROLE_ADMIN)
+def admin_user_edit(request, user_id):
+    target = get_object_or_404(User, pk=user_id)
+    form = AdminUserEditForm(request.POST or None, instance=target)
+    if request.method == "POST" and form.is_valid():
+        edited = form.save(commit=False)
+        if target.pk == request.user.pk:
+            if not edited.is_active:
+                messages.error(request, "You cannot suspend your own admin account.")
+                return redirect("admin_user_edit", user_id=target.pk)
+            if edited.role != User.ROLE_ADMIN:
+                messages.error(request, "You cannot remove your own admin role.")
+                return redirect("admin_user_edit", user_id=target.pk)
+
+        edited.email = form.cleaned_data["email"]
+        is_adm = edited.role == User.ROLE_ADMIN
+        edited.is_staff = is_adm
+        edited.is_superuser = is_adm
+        new_pw = form.cleaned_data.get("new_password")
+        if new_pw:
+            edited.set_password(new_pw)
+        edited.save()
+        messages.success(request, f"Updated {edited.full_name}.")
+        return redirect("admin_dashboard")
+
+    return render(request, "core/admin_user_edit.html", {"form": form, "target": target})
+
+
+@role_required(User.ROLE_ADMIN)
+@require_POST
+def admin_user_toggle(request, user_id):
+    target = get_object_or_404(User, pk=user_id)
+    if target.pk == request.user.pk:
+        messages.error(request, "You cannot suspend your own account.")
+    else:
+        target.is_active = not target.is_active
+        target.save(update_fields=["is_active"])
+        state = "activated" if target.is_active else "suspended"
+        messages.success(request, f"{target.full_name} has been {state}.")
+    return redirect("admin_dashboard")
+
+
+@role_required(User.ROLE_ADMIN)
+@require_POST
+def admin_user_delete(request, user_id):
+    target = get_object_or_404(User, pk=user_id)
+    if target.pk == request.user.pk:
+        messages.error(request, "You cannot delete your own account.")
+    else:
+        name = target.full_name
+        target.delete()
+        messages.success(request, f"Deleted user {name}.")
+    return redirect("admin_dashboard")
+
+
+@role_required(User.ROLE_ADMIN)
+def admin_sessions(request):
+    sessions = (
+        ClassSession.objects.select_related("teacher")
+        .annotate(attendance_count=Count("attendances"))
+        .order_by("-created_at")[:100]
+    )
+    return render(request, "core/admin_sessions.html", {**_admin_stats_context(), "sessions": sessions})
+
+
+@role_required(User.ROLE_ADMIN)
+@require_POST
+def admin_session_delete(request, session_id):
+    sess = get_object_or_404(ClassSession, pk=session_id)
+    subj = sess.subject
+    sess.delete()
+    messages.success(request, f"Deleted session '{subj}'.")
+    return redirect("admin_sessions")
+
+
+@role_required(User.ROLE_ADMIN)
+def admin_leaves(request):
+    status_filter = request.GET.get("status", "")
+    qs = LeaveRequest.objects.select_related("student", "decided_by")
+    if status_filter in {LeaveRequest.STATUS_PENDING, LeaveRequest.STATUS_APPROVED, LeaveRequest.STATUS_REJECTED}:
+        qs = qs.filter(status=status_filter)
+    return render(
+        request,
+        "core/admin_leaves.html",
+        {**_admin_stats_context(), "leaves": qs[:150], "status_filter": status_filter},
+    )
+
+
+@role_required(User.ROLE_ADMIN)
+def admin_settings_audit(request):
+    settings_obj = SystemSetting.get_solo()
+    form = SystemSettingForm(request.POST or None, instance=settings_obj)
+    if request.method == "POST" and form.is_valid():
+        form.save()
+        messages.success(request, "Geofence & QR settings updated.")
+        return redirect("admin_settings_audit")
+
+    failed_only = request.GET.get("failed") == "1"
+    logs_qs = AuditLog.objects.all()
+    if failed_only:
+        logs_qs = logs_qs.filter(success=False)
+
+    return render(
+        request,
+        "core/admin_settings_audit.html",
+        {**_admin_stats_context(), "form": form, "logs": logs_qs[:100], "failed_only": failed_only},
+    )
+
+
+# =====================================================================
+#  TEACHER PORTAL
+# =====================================================================
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+def teacher_dashboard(request):
+    cfg = SystemSetting.get_solo()
+    form = SessionStartForm(request.POST or None)
+
+    if request.method == "POST" and form.is_valid():
+        ClassSession.objects.filter(teacher=request.user, is_active=True).update(is_active=False)
+        ClassSession.objects.create(
+            subject=form.cleaned_data["subject"].strip(),
+            teacher=request.user,
+            lat=form.cleaned_data["lat"],
+            lon=form.cleaned_data["lon"],
+            qr_token=new_qr_token(),
+            qr_expires_at=timezone.now() + timedelta(seconds=cfg.qr_ttl_seconds),
+            is_active=True,
+        )
+        messages.success(request, "Live attendance session started.")
+        return redirect("teacher_dashboard")
+
+    active_session = ClassSession.objects.filter(teacher=request.user, is_active=True).first()
+    expires_in = 0
+    if active_session:
+        if timezone.now() >= active_session.qr_expires_at:
+            active_session.qr_token = new_qr_token()
+            active_session.qr_expires_at = timezone.now() + timedelta(seconds=cfg.qr_ttl_seconds)
+            active_session.save(update_fields=["qr_token", "qr_expires_at"])
+        expires_in = max(0, int((active_session.qr_expires_at - timezone.now()).total_seconds()))
+
+    return render(
+        request,
+        "core/teacher_dashboard.html",
+        {
+            "form": form,
+            "active_session": active_session,
+            "expires_in": expires_in,
+            "ttl_seconds": cfg.qr_ttl_seconds,
+            "max_distance_m": cfg.max_distance_m,
+        },
+    )
+
+
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+def teacher_history(request):
+    sessions = (
+        ClassSession.objects.filter(teacher=request.user)
+        .annotate(attendance_count=Count("attendances"))
+        .order_by("-created_at")[:50]
+    )
+    return render(request, "core/teacher_history.html", {"sessions": sessions})
+
+
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+def teacher_leaves(request):
+    status_filter = request.GET.get("status", "")
+    qs = LeaveRequest.objects.select_related("student", "decided_by")
+    if status_filter in {LeaveRequest.STATUS_PENDING, LeaveRequest.STATUS_APPROVED, LeaveRequest.STATUS_REJECTED}:
+        qs = qs.filter(status=status_filter)
+    return render(request, "core/teacher_leaves.html", {"leaves": qs[:150], "status_filter": status_filter})
+
+
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+def teacher_audit(request):
+    failed_only = request.GET.get("failed") == "1"
+    qs = AuditLog.objects.all()
+    if failed_only:
+        qs = qs.filter(success=False)
+    return render(request, "core/teacher_audit.html", {"logs": qs[:100], "failed_only": failed_only})
+
+
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+def session_detail(request, session_id):
+    sess = get_object_or_404(ClassSession.objects.select_related("teacher"), pk=session_id)
+    if request.user.role != User.ROLE_ADMIN and sess.teacher_id != request.user.id:
+        messages.error(request, "Session not found.")
+        return redirect("teacher_history")
+    attendees = sess.attendances.select_related("student").order_by("-marked_at")
+    return render(request, "core/session_detail.html", {"sess": sess, "attendees": attendees})
+
+
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+@require_POST
+def session_end(request, session_id):
+    sess = get_object_or_404(ClassSession, pk=session_id)
+    if request.user.role != User.ROLE_ADMIN and sess.teacher_id != request.user.id:
+        messages.error(request, "Session not found.")
+        return redirect("home")
+    sess.is_active = False
+    sess.save(update_fields=["is_active"])
+    messages.success(request, f"Session '{sess.subject}' ended.")
+    next_url = request.POST.get("next")
+    if next_url == "admin_sessions":
+        return redirect("admin_sessions")
+    if next_url == "teacher_history":
+        return redirect("teacher_history")
+    return redirect("teacher_dashboard")
+
+
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+@require_POST
+def leave_decide(request, leave_id):
+    leave = get_object_or_404(LeaveRequest, pk=leave_id)
+    decision = request.POST.get("status")
+    if decision in {LeaveRequest.STATUS_APPROVED, LeaveRequest.STATUS_REJECTED}:
+        leave.status = decision
+        leave.decided_by = request.user
+        leave.decided_at = timezone.now()
+        leave.save(update_fields=["status", "decided_by", "decided_at"])
+        messages.success(request, f"Leave request {decision}.")
+    return redirect("admin_leaves" if request.user.role == User.ROLE_ADMIN else "teacher_leaves")
+
+
+# =====================================================================
+#  STUDENT PORTAL
+# =====================================================================
+@role_required(User.ROLE_STUDENT)
+def student_dashboard(request):
+    cfg = SystemSetting.get_solo()
+    return render(request, "core/student_dashboard.html", {"max_distance_m": cfg.max_distance_m})
+
+
+@role_required(User.ROLE_STUDENT)
+def student_attendance(request):
+    totals = dict(ClassSession.objects.values_list("subject").annotate(cnt=Count("id")))
+    attended = dict(
+        Attendance.objects.filter(student=request.user)
+        .values_list("session__subject")
+        .annotate(cnt=Count("id"))
+    )
+    subjects = []
+    for subject, total in sorted(totals.items()):
+        got = attended.get(subject, 0)
+        pct = round(got * 100 / total, 1) if total else 0
+        subjects.append({"subject": subject, "total": total, "attended": got, "percentage": pct, "low": pct < 75})
+
+    all_total = sum(totals.values())
+    all_got = sum(attended.values())
+    overall = round(all_got * 100 / all_total, 1) if all_total else 0
+    recent = Attendance.objects.filter(student=request.user).select_related("session", "session__teacher")[:20]
+
+    return render(
+        request,
+        "core/student_attendance.html",
+        {
+            "subjects": subjects,
+            "overall": overall,
+            "all_total": all_total,
+            "all_got": all_got,
+            "recent": recent,
+        },
+    )
+
+
+@role_required(User.ROLE_STUDENT)
+def student_leave(request):
+    form = LeaveApplyForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        leave = form.save(commit=False)
+        leave.student = request.user
+        leave.save()
+        messages.success(request, "Leave request submitted.")
+        return redirect("student_leave")
+
+    my_leaves = LeaveRequest.objects.filter(student=request.user).select_related("decided_by")
+    return render(request, "core/student_leave.html", {"form": form, "my_leaves": my_leaves})
+
+
+# =====================================================================
+#  LIVE JSON ENDPOINTS (QR ROTATION, POLLING, GPS MARKING)
+# =====================================================================
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+@require_POST
+def api_session_refresh(request, session_id):
+    sess = get_object_or_404(ClassSession, pk=session_id)
+    if request.user.role != User.ROLE_ADMIN and sess.teacher_id != request.user.id:
+        return JsonResponse({"detail": "Session not found"}, status=404)
+    if not sess.is_active:
+        return JsonResponse({"detail": "Session already ended"}, status=400)
+
+    cfg = SystemSetting.get_solo()
+    sess.qr_token = new_qr_token()
+    sess.qr_expires_at = timezone.now() + timedelta(seconds=cfg.qr_ttl_seconds)
+    sess.save(update_fields=["qr_token", "qr_expires_at"])
+    return JsonResponse({"qr_token": sess.qr_token, "expires_in": cfg.qr_ttl_seconds, "ttl": cfg.qr_ttl_seconds})
+
+
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+def api_session_attendance(request, session_id):
+    sess = get_object_or_404(ClassSession, pk=session_id)
+    if request.user.role != User.ROLE_ADMIN and sess.teacher_id != request.user.id:
+        return JsonResponse({"detail": "Session not found"}, status=404)
+    rows = sess.attendances.select_related("student").order_by("-marked_at")
+    return JsonResponse(
+        {
+            "count": rows.count(),
+            "students": [
+                {
+                    "name": a.student.full_name,
+                    "email": a.student.email,
+                    "identifier": a.student.identifier,
+                    "marked_at": a.marked_at.isoformat(),
+                    "distance_m": round(a.distance_m, 1),
+                }
+                for a in rows
+            ],
+        }
+    )
+
+
+@role_required(User.ROLE_STUDENT)
+@require_POST
+def api_attendance_mark(request):
+    try:
+        payload = json.loads(request.body.decode("utf-8"))
+        token = str(payload.get("qr_token", "")).strip()
+        lat = float(payload["lat"])
+        lon = float(payload["lon"])
+    except (ValueError, KeyError, TypeError):
+        return JsonResponse({"detail": "Invalid QR token or GPS coordinates."}, status=400)
+
+    if not token or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+        return JsonResponse({"detail": "Invalid QR token or GPS range."}, status=400)
+
+    cfg = SystemSetting.get_solo()
+    sess = ClassSession.objects.filter(qr_token=token).first()
+
+    def reject(code: str, msg: str, session_obj=None, dist=None):
+        AuditLog.objects.create(
+            student=request.user,
+            student_name=request.user.full_name,
+            student_email=request.user.email,
+            session=session_obj,
+            subject=session_obj.subject if session_obj else "",
+            success=False,
+            reason=code,
+            distance_m=round(dist, 1) if dist is not None else None,
+            student_lat=lat,
+            student_lon=lon,
+        )
+        return JsonResponse({"detail": msg}, status=400)
+
+    if not sess:
+        return reject("invalid_token", "Invalid QR code or token.")
+    if not sess.is_active:
+        return reject("session_closed", "This session has ended.", sess)
+    if timezone.now() > sess.qr_expires_at + timedelta(seconds=QR_GRACE_SECONDS):
+        return reject("expired_token", "QR expired. Scan the latest code on the screen.", sess)
+
+    if Attendance.objects.filter(session=sess, student=request.user).exists():
+        return reject("already_marked", "You already marked attendance for this session.", sess)
+
+    dist = haversine_m(sess.lat, sess.lon, lat, lon)
+    if dist > cfg.max_distance_m:
+        return reject(
+            "out_of_range",
+            f"You are {round(dist)} m from class (limit {cfg.max_distance_m} m). Proxy attempt logged.",
+            sess,
+            dist,
+        )
+
+    try:
+        Attendance.objects.create(session=sess, student=request.user, distance_m=dist)
+    except IntegrityError:
+        return reject("already_marked", "You already marked attendance for this session.", sess)
+
+    AuditLog.objects.create(
+        student=request.user,
+        student_name=request.user.full_name,
+        student_email=request.user.email,
+        session=sess,
+        subject=sess.subject,
+        success=True,
+        reason="ok",
+        distance_m=round(dist, 1),
+        student_lat=lat,
+        student_lon=lon,
+    )
+    return JsonResponse({"message": f"Attendance marked for {sess.subject}", "distance_m": round(dist, 1)})
+
+
+# ── PWA offline fallback view ─────────────────────────────────────────────────
+def offline_view(request):
+    return render(request, "offline.html")

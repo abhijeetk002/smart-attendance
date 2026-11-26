@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% block title %}Live Session | Teacher{% endblock %}
+
+{% block content %}
+{% if not active_session %}
+  <div class="card border-0 shadow-sm mx-auto" style="max-width: 520px;">
+    <div class="card-body p-4">
+      <h2 class="h6 fw-bold mb-2">Start Attendance Session</h2>
+      <p class="small text-muted">Your current GPS coordinates will anchor the classroom geofence (limit {{ max_distance_m }} m).</p>
+      <form id="start-session-form" method="post">
+        {% csrf_token %}
+        <div class="mb-3">
+          <label class="form-label small text-muted mb-1">{{ form.subject.label }}</label>
+          {{ form.subject }}
+          {{ form.lat }}
+          {{ form.lon }}
+          {% if form.errors %}<div class="text-danger small mt-1">{{ form.errors }}</div>{% endif %}
+        </div>
+        <button id="btn-start-session" type="submit" class="btn btn-primary w-100 fw-semibold">Start Live Session</button>
+      </form>
+      <div id="gps-error" class="text-danger small mt-2"></div>
+    </div>
+  </div>
+{% else %}
+  <div class="row g-3">
+    <div class="col-md-6">
+      <div class="card border-0 shadow-sm">
+        <div class="card-body text-center p-4">
+          <span class="badge bg-success mb-2">LIVE SESSION</span>
+          <h2 class="h5 fw-bold mb-1">{{ active_session.subject }}</h2>
+          <div class="small text-muted mb-3">
+            GPS: {{ active_session.lat|floatformat:5 }}, {{ active_session.lon|floatformat:5 }} · Limit {{ max_distance_m }} m
+          </div>
+
+          <div id="qrcode" class="mx-auto"></div>
+
+          <div class="mt-3">
+            <span class="small text-muted">Token:</span>
+            <code id="live-token" class="px-2 py-1 bg-light rounded user-select-all">{{ active_session.qr_token }}</code>
+            <button id="btn-copy-token" type="button" class="btn btn-sm btn-link py-0">Copy</button>
+          </div>
+
+          <div class="mt-2">Refreshes in <strong id="countdown">{{ expires_in }}s</strong></div>
+          <div class="progress mt-1" style="height: 6px;">
+            <div id="countdown-bar" class="progress-bar" style="width: 100%;"></div>
+          </div>
+
+          <div class="d-flex gap-2 justify-content-center mt-3">
+            <button id="btn-refresh-now" type="button" class="btn btn-outline-primary btn-sm">Rotate QR Now</button>
+            <form method="post" action="{% url 'session_end' active_session.id %}" class="d-inline">
+              {% csrf_token %}
+              <button type="submit" class="btn btn-outline-danger btn-sm">End Session</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-md-6">
+      <div class="card border-0 shadow-sm h-100">
+        <div class="card-body">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <h2 class="h6 fw-bold mb-0">Present Students</h2>
+            <span id="live-count" class="badge bg-success">0</span>
+          </div>
+          <ul id="live-list" class="list-group list-group-flush">
+            <li class="list-group-item text-muted px-0">Waiting for students to scan…</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+{% endif %}
+{% endblock %}
+
+{% block extra_js %}
+{% if not active_session %}
+<script>
+  const form = document.getElementById("start-session-form");
+  const btn = document.getElementById("btn-start-session");
+  const errBox = document.getElementById("gps-error");
+
+  form.addEventListener("submit", (e) => {
+    if (document.getElementById("id_lat").value && document.getElementById("id_lon").value) return;
+    e.preventDefault();
+    errBox.textContent = "";
+    btn.disabled = true;
+    btn.textContent = "Getting GPS…";
+    if (!navigator.geolocation) {
+      errBox.textContent = "GPS not supported in this browser.";
+      btn.disabled = false;
+      btn.textContent = "Start Live Session";
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        document.getElementById("id_lat").value = pos.coords.latitude;
+        document.getElementById("id_lon").value = pos.coords.longitude;
+        form.submit();
+      },
+      () => {
+        errBox.textContent = "Could not get GPS. Please allow location permission.";
+        btn.disabled = false;
+        btn.textContent = "Start Live Session";
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+    );
+  });
+</script>
+{% else %}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+  const csrfToken = "{{ csrf_token }}";
+  const refreshUrl = "{% url 'api_session_refresh' active_session.id %}";
+  const pollUrl = "{% url 'api_session_attendance' active_session.id %}";
+  let ttlMs = {{ ttl_seconds }} * 1000;
+  let deadline = Date.now() + {{ expires_in }} * 1000;
+  let refreshing = false;
+
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  function renderQR(token, expiresIn, ttl) {
+    ttlMs = (ttl || 30) * 1000;
+    const box = document.getElementById("qrcode");
+    box.innerHTML = "";
+    new QRCode(box, { text: token, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
+    document.getElementById("live-token").textContent = token;
+    deadline = Date.now() + expiresIn * 1000;
+  }
+
+  async function refreshToken() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const r = await fetch(refreshUrl, { method: "POST", headers: { "X-CSRFToken": csrfToken } });
+      if (r.ok) {
+        const d = await r.json();
+        renderQR(d.qr_token, d.expires_in, d.ttl);
+      }
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function pollAttendance() {
+    try {
+      const r = await fetch(pollUrl);
+      if (!r.ok) return;
+      const d = await r.json();
+      document.getElementById("live-count").textContent = d.count;
+      const list = document.getElementById("live-list");
+      list.innerHTML = d.students.length
+        ? d.students.map((s) => `
+          <li class="list-group-item d-flex justify-content-between px-0">
+            <span><strong>${esc(s.name)}</strong><br><small class="text-muted">${esc(s.email)}</small></span>
+            <span class="text-end"><small>${new Date(s.marked_at).toLocaleTimeString()}</small><br><small class="text-muted">${s.distance_m} m</small></span>
+          </li>`).join("")
+        : '<li class="list-group-item text-muted px-0">Waiting for students to scan…</li>';
+    } catch (e) {}
+  }
+
+  renderQR("{{ active_session.qr_token|escapejs }}", {{ expires_in }}, {{ ttl_seconds }});
+  setInterval(() => {
+    const left = Math.max(0, deadline - Date.now());
+    document.getElementById("countdown").textContent = Math.ceil(left / 1000) + "s";
+    document.getElementById("countdown-bar").style.width = Math.min(100, (left / ttlMs) * 100) + "%";
+    if (left <= 0) refreshToken();
+  }, 250);
+  setInterval(pollAttendance, 4000);
+  pollAttendance();
+
+  document.getElementById("btn-refresh-now").addEventListener("click", refreshToken);
+  document.getElementById("btn-copy-token").addEventListener("click", () => {
+    navigator.clipboard?.writeText(document.getElementById("live-token").textContent);
+  });
+</script>
+{% endif %}
+{% endblock %}

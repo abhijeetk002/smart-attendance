@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Sign In | Smart Attendance{% endblock %}
+
+{% block content %}
+<div class="mx-auto" style="max-width: 440px;">
+  <div class="text-center mb-4">
+    <div class="logo-badge mx-auto mb-2">📍</div>
+    <h1 class="h4 fw-bold mb-1">Smart Attendance</h1>
+    <p class="text-muted small mb-0">Django QR + GPS Attendance Platform</p>
+  </div>
+
+  <div class="card border-0 shadow-sm">
+    <div class="card-body p-4">
+      <div class="btn-group w-100 mb-3">
+        <a href="{% url 'login' %}" class="btn btn-primary">Login</a>
+        <a href="{% url 'register' %}" class="btn btn-outline-primary">Register</a>
+      </div>
+
+      <form method="post">
+        {% csrf_token %}
+        {% for field in form %}
+          <div class="mb-3">
+            <label class="form-label small text-muted mb-1">{{ field.label }}</label>
+            {{ field }}
+            {% if field.errors %}<div class="text-danger small mt-1">{{ field.errors|join:", " }}</div>{% endif %}
+          </div>
+        {% endfor %}
+        <button type="submit" class="btn btn-primary w-100 fw-semibold">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="card border-0 shadow-sm mt-3">
+    <div class="card-body small">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <span class="fw-bold">Demo Accounts (tap to fill)</span>
+        <form method="post" action="{% url 'seed_demo' %}" class="d-inline">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-link btn-sm p-0 text-decoration-none">Seed Demo Users</button>
+        </form>
+      </div>
+      <div class="d-flex flex-wrap gap-2">
+        <button type="button" class="btn btn-sm btn-outline-danger demo-fill" data-email="admin@demo.com" data-pass="admin123">🛡️ Admin</button>
+        <button type="button" class="btn btn-sm btn-outline-primary demo-fill" data-email="teacher@demo.com" data-pass="teacher123">👩‍🏫 Teacher</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary demo-fill" data-email="student1@demo.com" data-pass="student123">🎓 Student 1</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary demo-fill" data-email="student2@demo.com" data-pass="student123">🎓 Student 2</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+  document.querySelectorAll(".demo-fill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.getElementById("id_email").value = btn.dataset.email;
+      document.getElementById("id_password").value = btn.dataset.pass;
+    });
+  });
+</script>
+{% endblock %}

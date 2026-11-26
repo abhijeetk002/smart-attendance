@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}All Leaves | Admin{% endblock %}
+
+{% block content %}
+<div class="card border-0 shadow-sm">
+  <div class="card-body">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+      <h2 class="h6 fw-bold mb-0">All Leave Requests</h2>
+      <div class="btn-group btn-group-sm">
+        <a href="{% url 'admin_leaves' %}" class="btn {% if not status_filter %}btn-primary{% else %}btn-outline-primary{% endif %}">All</a>
+        <a href="?status=pending" class="btn {% if status_filter == 'pending' %}btn-primary{% else %}btn-outline-primary{% endif %}">Pending</a>
+        <a href="?status=approved" class="btn {% if status_filter == 'approved' %}btn-primary{% else %}btn-outline-primary{% endif %}">Approved</a>
+        <a href="?status=rejected" class="btn {% if status_filter == 'rejected' %}btn-primary{% else %}btn-outline-primary{% endif %}">Rejected</a>
+      </div>
+    </div>
+
+    {% for l in leaves %}
+      <div class="border-bottom py-2">
+        <div class="d-flex justify-content-between">
+          <strong>{{ l.student.full_name }} <small class="text-muted fw-normal">{{ l.student.email }}</small></strong>
+          <span class="badge {% if l.status == 'approved' %}bg-success{% elif l.status == 'rejected' %}bg-danger{% else %}bg-warning text-dark{% endif %}">{{ l.status }}</span>
+        </div>
+        <div class="small text-muted">{{ l.subject }} · {{ l.from_date }} → {{ l.to_date }}</div>
+        <div class="small my-1">{{ l.reason }}</div>
+        {% if l.status == 'pending' %}
+          <form method="post" action="{% url 'leave_decide' l.id %}" class="d-flex gap-2 mt-1">
+            {% csrf_token %}
+            <button name="status" value="approved" type="submit" class="btn btn-sm btn-success">Approve</button>
+            <button name="status" value="rejected" type="submit" class="btn btn-sm btn-outline-danger">Reject</button>
+          </form>
+        {% elif l.decided_by %}
+          <small class="text-muted">Decided by {{ l.decided_by.full_name }} ({{ l.decided_by.role }})</small>
+        {% endif %}
+      </div>
+    {% empty %}
+      <p class="text-muted small mb-0">No leave requests found.</p>
+    {% endfor %}
+  </div>
+</div>
+{% endblock %}

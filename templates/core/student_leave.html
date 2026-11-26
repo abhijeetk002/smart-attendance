@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Leave Requests | Student{% endblock %}
+
+{% block content %}
+<div class="row g-3">
+  <div class="col-md-5">
+    <div class="card border-0 shadow-sm">
+      <div class="card-body">
+        <h2 class="h6 fw-bold mb-3">Apply for Leave</h2>
+        <form method="post">
+          {% csrf_token %}
+          {% for field in form %}
+            <div class="mb-2">
+              <label class="form-label small text-muted mb-1">{{ field.label }}</label>
+              {{ field }}
+              {% if field.errors %}<div class="text-danger small mt-1">{{ field.errors|join:", " }}</div>{% endif %}
+            </div>
+          {% endfor %}
+          {% if form.non_field_errors %}<div class="text-danger small mb-2">{{ form.non_field_errors|join:", " }}</div>{% endif %}
+          <button type="submit" class="btn btn-primary w-100 mt-2">Submit Request</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-md-7">
+    <div class="card border-0 shadow-sm">
+      <div class="card-body">
+        <h2 class="h6 fw-bold mb-3">My Leave Requests</h2>
+        {% for l in my_leaves %}
+          <div class="border-bottom py-2">
+            <div class="d-flex justify-content-between">
+              <strong>{{ l.subject }}</strong>
+              <span class="badge {% if l.status == 'approved' %}bg-success{% elif l.status == 'rejected' %}bg-danger{% else %}bg-warning text-dark{% endif %}">{{ l.status }}</span>
+            </div>
+            <small class="text-muted">{{ l.from_date }} → {{ l.to_date }}</small>
+            <div class="small mt-1">{{ l.reason }}</div>
+            {% if l.decided_by %}<small class="text-muted">Decided by {{ l.decided_by.full_name }} ({{ l.decided_by.role }})</small>{% endif %}
+          </div>
+        {% empty %}
+          <p class="text-muted small mb-0">No requests yet.</p>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

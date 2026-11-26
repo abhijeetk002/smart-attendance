@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}My Attendance | Student{% endblock %}
+
+{% block content %}
+<div class="row g-3">
+  <div class="col-md-7">
+    <div class="card border-0 shadow-sm">
+      <div class="card-body">
+        <h2 class="h6 fw-bold mb-3">Subject-wise Attendance</h2>
+        {% for s in subjects %}
+          <div class="mb-3">
+            <div class="d-flex justify-content-between">
+              <strong>{{ s.subject }}</strong>
+              <span class="badge bg-{% if s.low %}danger{% else %}success{% endif %}">{{ s.percentage }}%</span>
+            </div>
+            <div class="progress my-1" style="height: 8px;">
+              <div class="progress-bar bg-{% if s.low %}danger{% else %}success{% endif %}" style="width: {{ s.percentage }}%;"></div>
+            </div>
+            <small class="text-muted">{{ s.attended }} / {{ s.total }} classes</small>
+            {% if s.low %}<div class="text-danger small fw-semibold">⚠ Below 75% attendance requirement</div>{% endif %}
+          </div>
+        {% empty %}
+          <p class="text-muted small mb-0">No classes recorded yet.</p>
+        {% endfor %}
+
+        {% if subjects %}
+          <hr>
+          <div class="d-flex justify-content-between align-items-center">
+            <span class="fw-semibold">Overall ({{ all_got }} / {{ all_total }})</span>
+            <strong class="fs-5 {% if overall < 75 %}text-danger{% else %}text-success{% endif %}">{{ overall }}%</strong>
+          </div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="col-md-5">
+    <div class="card border-0 shadow-sm">
+      <div class="card-body">
+        <h2 class="h6 fw-bold mb-3">Recent Check-ins</h2>
+        {% for a in recent %}
+          <div class="border-bottom py-2">
+            <div class="d-flex justify-content-between">
+              <strong>{{ a.session.subject }}</strong>
+              <span class="badge bg-light text-dark border">{{ a.distance_m|floatformat:1 }} m</span>
+            </div>
+            <small class="text-muted">{{ a.session.teacher.full_name }} · {{ a.marked_at|date:"M d, Y H:i" }}</small>
+          </div>
+        {% empty %}
+          <p class="text-muted small mb-0">No check-ins yet.</p>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

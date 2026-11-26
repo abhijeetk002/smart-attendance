@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Audit Log | Teacher{% endblock %}
+
+{% block content %}
+<div class="card border-0 shadow-sm">
+  <div class="card-body">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+      <h2 class="h6 fw-bold mb-0">Attendance Attempts & Proxy Log</h2>
+      <a href="{% if failed_only %}{% url 'teacher_audit' %}{% else %}?failed=1{% endif %}" class="btn btn-sm {% if failed_only %}btn-danger{% else %}btn-outline-danger{% endif %}">
+        {% if failed_only %}Showing Failed Only (Reset){% else %}Show Failed Only{% endif %}
+      </a>
+    </div>
+
+    {% for a in logs %}
+      <div class="border-bottom py-2">
+        <div class="d-flex justify-content-between">
+          <strong>{{ a.student_name }} <small class="text-muted fw-normal">{{ a.student_email }}</small></strong>
+          <span class="badge bg-{% if a.success %}success{% else %}danger{% endif %}">{% if a.success %}success{% else %}{{ a.reason }}{% endif %}</span>
+        </div>
+        <small class="text-muted">{{ a.subject|default:"unknown session" }} · {% if a.distance_m != None %}{{ a.distance_m }} m{% else %}n/a{% endif %} · {{ a.created_at|date:"M d, Y H:i:s" }}</small>
+      </div>
+    {% empty %}
+      <p class="text-muted small mb-0">No attempts logged yet.</p>
+    {% endfor %}
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}Scan QR | Student{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+  <div class="col-md-7">
+    <div class="card border-0 shadow-sm">
+      <div class="card-body p-4">
+        <h2 class="h6 fw-bold">Scan Class QR</h2>
+        <p class="small text-muted">Stay inside the classroom (within {{ max_distance_m }} m). Camera + GPS permission required.</p>
+
+        <div id="reader"></div>
+        <button id="btn-scan" type="button" class="btn btn-primary w-100 mt-2">Start Camera Scanner</button>
+
+        <div class="mt-3 pt-3 border-top">
+          <label class="small text-muted fw-semibold mb-1">Or enter rotating session token manually</label>
+          <div class="input-group">
+            <input id="manual-token" class="form-control" placeholder="Paste QR token shown by teacher">
+            <button id="btn-manual-mark" type="button" class="btn btn-outline-primary">Mark Present</button>
+          </div>
+        </div>
+
+        <div id="scan-result" class="mt-3"></div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+  const csrfToken = "{{ csrf_token }}";
+  const markUrl = "{% url 'api_attendance_mark' %}";
+  let scanner = null;
+  let busy = false;
+
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  function showResult(ok, html) {
+    document.getElementById("scan-result").innerHTML =
+      `<div class="result-box ${ok ? "result-ok" : "result-bad"}">${html}</div>`;
+  }
+
+  function getGPS() {
+    return new Promise((resolve, reject) => {
+      if (!navigator.geolocation) return reject(new Error("GPS not supported on this device."));
+      navigator.geolocation.getCurrentPosition(
+        (p) => resolve({ lat: p.coords.latitude, lon: p.coords.longitude }),
+        () => reject(new Error("Could not get GPS. Please turn on Location and allow permission.")),
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+      );
+    });
+  }
+
+  async function submitToken(token) {
+    if (!token || !token.trim()) return showResult(false, "❌ Please enter or scan a QR token.");
+    document.getElementById("scan-result").innerHTML = '<div class="text-center text-muted py-2">Acquiring GPS & verifying…</div>';
+    try {
+      const gps = await getGPS();
+      const res = await fetch(markUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken },
+        body: JSON.stringify({ qr_token: token.trim(), lat: gps.lat, lon: gps.lon }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Could not mark attendance.");
+      showResult(true, `✅ ${esc(data.message)}<br><small>Distance from class: ${data.distance_m} m</small>`);
+      document.getElementById("manual-token").value = "";
+    } catch (e) {
+      showResult(false, "❌ " + esc(e.message));
+    }
+  }
+
+  async function stopScanner() {
+    if (scanner) {
+      try { await scanner.stop(); scanner.clear(); } catch (e) {}
+      scanner = null;
+    }
+    document.getElementById("btn-scan").textContent = "Start Camera Scanner";
+  }
+
+  document.getElementById("btn-scan").addEventListener("click", async () => {
+    if (scanner) return stopScanner();
+    document.getElementById("scan-result").innerHTML = "";
+    scanner = new Html5Qrcode("reader");
+    try {
+      await scanner.start(
+        { facingMode: "environment" },
+        { fps: 10, qrbox: { width: 220, height: 220 } },
+        async (text) => {
+          if (busy) return;
+          busy = true;
+          await stopScanner();
+          await submitToken(text);
+          busy = false;
+        },
+        () => {}
+      );
+      document.getElementById("btn-scan").textContent = "Stop Camera Scanner";
+    } catch (e) {
+      scanner = null;
+      showResult(false, "❌ Could not start camera: " + esc(e));
+    }
+  });
+
+  document.getElementById("btn-manual-mark").addEventListener("click", () => {
+    submitToken(document.getElementById("manual-token").value);
+  });
+</script>
+{% endblock %}

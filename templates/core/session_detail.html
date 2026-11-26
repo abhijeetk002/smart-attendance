@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{{ sess.subject }} Attendees{% endblock %}
+
+{% block content %}
+<div class="card border-0 shadow-sm">
+  <div class="card-body">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+      <div>
+        <h2 class="h5 fw-bold mb-0">{{ sess.subject }} ({{ attendees|length }} present)</h2>
+        <small class="text-muted">Teacher: {{ sess.teacher.full_name }} · {{ sess.created_at|date:"M d, Y H:i" }}</small>
+      </div>
+      <a href="{% if user.role == 'admin' %}{% url 'admin_sessions' %}{% else %}{% url 'teacher_history' %}{% endif %}" class="btn btn-sm btn-outline-secondary">Back</a>
+    </div>
+
+    {% for a in attendees %}
+      <div class="border-bottom py-2 d-flex justify-content-between">
+        <div>
+          <strong>{{ a.student.full_name }}</strong>
+          <div class="small text-muted">{{ a.student.email }}{% if a.student.identifier %} · {{ a.student.identifier }}{% endif %}</div>
+        </div>
+        <div class="text-end small">
+          <div>{{ a.marked_at|date:"H:i:s" }}</div>
+          <div class="text-muted">{{ a.distance_m|floatformat:1 }} m</div>
+        </div>
+      </div>
+    {% empty %}
+      <p class="text-muted small mb-0">No students marked attendance in this session.</p>
+    {% endfor %}
+  </div>
+</div>
+{% endblock %}
