@@ -20,11 +20,10 @@ def new_qr_token() -> str:
 def seed_demo_data() -> list[str]:
     from .models import SystemSetting, User
 
-    # Only teacher and students for testing - NEVER demo admin
     demo_accounts = [
         ("Prof. Sharma", "teacher@demo.com", "teacher123", User.ROLE_TEACHER, "Computer Science", "TCH-101", False),
+        ("Demo Student", "student@demo.com", "student123", User.ROLE_STUDENT, "Computer Science", "STU-101", False),
         ("Aarav Student", "student1@demo.com", "student123", User.ROLE_STUDENT, "Computer Science", "STU-201", False),
-        ("Diya Student", "student2@demo.com", "student123", User.ROLE_STUDENT, "Computer Science", "STU-202", False),
     ]
     created = []
     for full_name, email, pw, role, dept, ident, is_staff in demo_accounts:

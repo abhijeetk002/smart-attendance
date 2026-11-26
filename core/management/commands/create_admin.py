@@ -1,4 +1,4 @@
-"""Management command: create a real admin from environment variables and purge demo admin.
+"""Management command: create a real admin, purge demo admin, and ensure 1 demo teacher + 1 demo student.
 
 Set these on Render dashboard → Environment:
     ADMIN_EMAIL     your real email (e.g., abhijeet95799@gmail.com)
@@ -7,11 +7,11 @@ Set these on Render dashboard → Environment:
 """
 import os
 from django.core.management.base import BaseCommand
-from core.models import User
+from core.models import User, SystemSetting
 
 
 class Command(BaseCommand):
-    help = "Create the production admin account and delete any insecure demo admin accounts"
+    help = "Create production admin, remove demo admin, and ensure active demo teacher and student accounts"
 
     def handle(self, *args, **kwargs):
         # 1. Purge any insecure demo admin accounts completely
@@ -52,3 +52,36 @@ class Command(BaseCommand):
             u.is_superuser = False
             u.save()
             self.stdout.write(self.style.WARNING(f"Demoted unauthorized admin: {u.email}"))
+
+        # 5. Ensure exactly 1 active Demo Teacher and 1 active Demo Student
+        demo_users = [
+            ("teacher@demo.com", "teacher123", "Prof. Sharma", User.ROLE_TEACHER, "Computer Science", "TCH-101"),
+            ("student@demo.com", "student123", "Demo Student", User.ROLE_STUDENT, "Computer Science", "STU-101"),
+            ("student1@demo.com", "student123", "Aarav Student", User.ROLE_STUDENT, "Computer Science", "STU-201"),
+        ]
+
+        for demo_email, demo_pw, demo_name, demo_role, demo_dept, demo_ident in demo_users:
+            if User.objects.filter(email=demo_email).exists():
+                u = User.objects.get(email=demo_email)
+                u.set_password(demo_pw)
+                u.role = demo_role
+                u.full_name = demo_name
+                u.department = demo_dept
+                u.identifier = demo_ident
+                u.is_active = True
+                u.is_staff = False
+                u.is_superuser = False
+                u.save()
+            else:
+                User.objects.create_user(
+                    email=demo_email,
+                    password=demo_pw,
+                    full_name=demo_name,
+                    role=demo_role,
+                    department=demo_dept,
+                    identifier=demo_ident,
+                    is_active=True,
+                )
+            self.stdout.write(self.style.SUCCESS(f"Demo account ready: {demo_email}"))
+
+        SystemSetting.get_solo()
