@@ -37,7 +37,7 @@
           <a href="{% url 'admin_sessions' %}" class="nav-pill {% if request.resolver_match.url_name == 'admin_sessions' %}active{% endif %}">📅 Sessions</a>
           <a href="{% url 'admin_leaves' %}" class="nav-pill {% if request.resolver_match.url_name == 'admin_leaves' %}active{% endif %}">📝 Leaves</a>
           <a href="{% url 'admin_settings_audit' %}" class="nav-pill {% if request.resolver_match.url_name == 'admin_settings_audit' %}active{% endif %}">⚙️ Audit &amp; Settings</a>
-          <a href="/admin/" class="nav-pill" target="_blank">Django Admin</a>
+          <a href="/site-control-panel/" class="nav-pill" target="_blank">Django Admin</a>
         {% elif user.role == 'teacher' %}
           <a href="{% url 'teacher_dashboard' %}" class="nav-pill {% if request.resolver_match.url_name == 'teacher_dashboard' %}active{% endif %}">🎯 Live Session</a>
           <a href="{% url 'teacher_history' %}" class="nav-pill {% if request.resolver_match.url_name == 'teacher_history' %}active{% endif %}">📚 History</a>

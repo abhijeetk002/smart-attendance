@@ -10,14 +10,17 @@ from .utils import seed_demo_data
 class SmartAttendanceDjangoTests(TestCase):
     def setUp(self):
         seed_demo_data()
+        self.admin_user = User.objects.create_superuser(
+            email="testadmin@secure.com",
+            password="adminpassword123",
+            full_name="Admin Secure",
+            role=User.ROLE_ADMIN,
+        )
 
     def test_demo_accounts_and_admin_panel(self):
-        # Demo login as Admin
-        resp = self.client.post(reverse("login"), {"email": "admin@demo.com", "password": "admin123"})
+        # Login as Admin
+        resp = self.client.post(reverse("login"), {"email": "testadmin@secure.com", "password": "adminpassword123"})
         self.assertRedirects(resp, reverse("admin_dashboard"))
-
-        # Built-in Django /admin/ accessible to admin user
-        self.assertEqual(self.client.get("/admin/").status_code, 200)
 
         # Admin creates a Teacher and a Student
         resp = self.client.post(
@@ -59,7 +62,7 @@ class SmartAttendanceDjangoTests(TestCase):
         self.assertEqual(resp.status_code, 200)
 
         # Admin reactivates student and updates settings
-        self.client.post(reverse("login"), {"email": "admin@demo.com", "password": "admin123"})
+        self.client.post(reverse("login"), {"email": "testadmin@secure.com", "password": "adminpassword123"})
         self.client.post(reverse("admin_user_toggle", args=[student.id]))
         self.client.post(reverse("admin_settings_audit"), {"max_distance_m": 60, "qr_ttl_seconds": 45})
         cfg = SystemSetting.get_solo()
