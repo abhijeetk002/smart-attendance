@@ -1,6 +1,8 @@
 import json
+import math
 from datetime import timedelta
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
@@ -22,6 +24,13 @@ from .forms import (
     SystemSettingForm,
 )
 from .models import Attendance, AuditLog, ClassSession, LeaveRequest, SystemSetting, User
+from .security import (
+    get_client_ip,
+    is_rate_limited,
+    record_failed_attempt,
+    record_security_audit,
+    reset_rate_limit,
+)
 from .utils import QR_GRACE_SECONDS, haversine_m, new_qr_token, seed_demo_data
 
 
@@ -46,18 +55,56 @@ def login_view(request):
     if request.user.is_authenticated:
         return _redirect_by_role(request.user)
 
+    ip = get_client_ip(request)
     form = LoginForm(request.POST or None)
+
     if request.method == "POST" and form.is_valid():
         email = form.cleaned_data["email"].strip().lower()
         password = form.cleaned_data["password"]
+
+        # 1. Check brute force rate limits (max 5 failed attempts per 5 minutes)
+        ip_blocked, ip_wait = is_rate_limited(f"login_fail_ip:{ip}", limit=5, window_seconds=300)
+        email_blocked, email_wait = is_rate_limited(f"login_fail_email:{email}", limit=5, window_seconds=300)
+
+        if ip_blocked or email_blocked:
+            wait_sec = max(ip_wait, email_wait)
+            record_security_audit(
+                request,
+                reason="login_rate_limited",
+                subject=f"Rate-limit blocked for {email}",
+                success=False,
+            )
+            messages.error(request, f"Too many failed login attempts. Please wait {wait_sec} seconds before trying again.")
+            return render(request, "core/login.html", {"form": form})
+
         existing = User.objects.filter(email=email).first()
         if existing and not existing.is_active:
+            record_security_audit(
+                request,
+                reason="login_suspended_account",
+                student=existing,
+                success=False,
+            )
             messages.error(request, "Your account is suspended. Contact the administrator.")
         else:
             user = authenticate(request, username=email, password=password)
             if user is not None:
+                # Reset rate limits upon valid credentials
+                reset_rate_limit(f"login_fail_ip:{ip}")
+                reset_rate_limit(f"login_fail_email:{email}")
                 login(request, user)
                 return _redirect_by_role(user)
+
+            # Record failed login attempt for both IP and target email
+            record_failed_attempt(f"login_fail_ip:{ip}", window_seconds=300)
+            record_failed_attempt(f"login_fail_email:{email}", window_seconds=300)
+            record_security_audit(
+                request,
+                reason="login_invalid_credentials",
+                student=existing,
+                subject=f"Failed login for {email}",
+                success=False,
+            )
             messages.error(request, "Invalid email or password.")
 
     return render(request, "core/login.html", {"form": form})
@@ -72,6 +119,11 @@ def register_view(request):
         user = form.save(commit=False)
         user.email = form.cleaned_data["email"]
         user.set_password(form.cleaned_data["password"])
+        # Explicit privilege separation: self-registered users are strictly Students
+        user.role = User.ROLE_STUDENT
+        user.is_staff = False
+        user.is_superuser = False
+        user.is_active = True
         user.save()
         login(request, user)
         messages.success(request, f"Welcome, {user.full_name}! Account created.")
@@ -89,6 +141,9 @@ def logout_view(request):
 
 @require_POST
 def seed_demo_view(request):
+    # Security: Disable unauthorized demo seeding in production
+    if not settings.DEBUG and not (request.user.is_authenticated and request.user.role == User.ROLE_ADMIN):
+        return JsonResponse({"detail": "Demo seeding is disabled in production environments."}, status=403)
     created = seed_demo_data()
     if created:
         messages.success(request, f"Created demo accounts: {', '.join(created)}")
@@ -367,6 +422,16 @@ def session_end(request, session_id):
 @require_POST
 def leave_decide(request, leave_id):
     leave = get_object_or_404(LeaveRequest, pk=leave_id)
+
+    # Authorization verification: Teachers may only approve leaves for their own subjects (or 'All')
+    if request.user.role == User.ROLE_TEACHER:
+        teacher_subjects = {
+            s.strip().lower() for s in ClassSession.objects.filter(teacher=request.user).values_list("subject", flat=True)
+        }
+        if leave.subject.strip().lower() != "all" and leave.subject.strip().lower() not in teacher_subjects:
+            messages.error(request, "You are only authorized to decide leaves for subjects you teach.")
+            return redirect("teacher_leaves")
+
     decision = request.POST.get("status")
     if decision in {LeaveRequest.STATUS_APPROVED, LeaveRequest.STATUS_REJECTED}:
         leave.status = decision
@@ -477,15 +542,29 @@ def api_session_attendance(request, session_id):
 @role_required(User.ROLE_STUDENT)
 @require_POST
 def api_attendance_mark(request):
+    if not request.user.is_active:
+        return JsonResponse({"detail": "Account is suspended."}, status=403)
+
+    # Scan rate limiting: prevent automated scripts from brute-forcing tokens (10 scans / min)
+    is_blocked, wait_sec = is_rate_limited(f"att_scan:{request.user.id}", limit=10, window_seconds=60)
+    if is_blocked:
+        return JsonResponse(
+            {"detail": f"Scan rate limit exceeded. Please wait {wait_sec} seconds before trying again."},
+            status=429,
+        )
+    record_failed_attempt(f"att_scan:{request.user.id}", window_seconds=60)
+
     try:
         payload = json.loads(request.body.decode("utf-8"))
         token = str(payload.get("qr_token", "")).strip()
         lat = float(payload["lat"])
         lon = float(payload["lon"])
-    except (ValueError, KeyError, TypeError):
+        if math.isnan(lat) or math.isnan(lon) or math.isinf(lat) or math.isinf(lon):
+            raise ValueError("Coordinates are not valid numbers")
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
         return JsonResponse({"detail": "Invalid QR token or GPS coordinates."}, status=400)
 
-    if not token or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+    if not token or len(token) > 64 or not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
         return JsonResponse({"detail": "Invalid QR token or GPS range."}, status=400)
 
     cfg = SystemSetting.get_solo()

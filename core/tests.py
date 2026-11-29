@@ -1,5 +1,6 @@
 import json
 
+from django.core.cache import cache
 from django.test import TestCase
 from django.urls import reverse
 
@@ -9,6 +10,7 @@ from .utils import seed_demo_data
 
 class SmartAttendanceDjangoTests(TestCase):
     def setUp(self):
+        cache.clear()
         seed_demo_data()
         self.admin_user = User.objects.create_superuser(
             email="testadmin@secure.com",
@@ -137,3 +139,69 @@ class SmartAttendanceDjangoTests(TestCase):
         )
         self.assertEqual(resp.status_code, 200)
         self.assertFalse(User.objects.filter(email="evil@demo.com").exists())
+
+        # Also verify attempting to self-register as Teacher is rejected
+        resp_teacher = self.client.post(
+            reverse("register"),
+            {
+                "full_name": "Fake Teacher",
+                "email": "fake.teacher@demo.com",
+                "password": "password123",
+                "role": "teacher",
+            },
+        )
+        self.assertEqual(resp_teacher.status_code, 200)
+        self.assertFalse(User.objects.filter(email="fake.teacher@demo.com").exists())
+
+    def test_login_brute_force_rate_limiting(self):
+        # 5 consecutive failed logins should be allowed to fail normally
+        for _ in range(5):
+            r = self.client.post(reverse("login"), {"email": "target@example.com", "password": "wrongpassword"})
+            self.assertEqual(r.status_code, 200)
+
+        # 6th attempt should be blocked by the rate limiter
+        r_blocked = self.client.post(reverse("login"), {"email": "target@example.com", "password": "wrongpassword"})
+        self.assertEqual(r_blocked.status_code, 200)
+        messages_list = list(r_blocked.context["messages"])
+        self.assertTrue(any("Too many failed login attempts" in str(m) for m in messages_list))
+
+    def test_attendance_mark_security_checks(self):
+        # 1. Suspended account rejection
+        student = User.objects.get(email="student1@demo.com")
+        student.is_active = False
+        student.save()
+
+        self.client.post(reverse("login"), {"email": "teacher@demo.com", "password": "teacher123"})
+        self.client.post(
+            reverse("teacher_dashboard"),
+            {"subject": "Cyber Security", "lat": 19.0760, "lon": 72.8777},
+        )
+        sess = ClassSession.objects.get(subject="Cyber Security")
+
+        self.client.post(reverse("logout"))
+        # Inactive student cannot even login
+        r_login = self.client.post(reverse("login"), {"email": "student1@demo.com", "password": "student123"})
+        self.assertEqual(r_login.status_code, 200)
+        self.assertFalse(r_login.wsgi_request.user.is_authenticated)
+
+        # Reactivate student
+        student.is_active = True
+        student.save()
+        self.client.post(reverse("login"), {"email": "student1@demo.com", "password": "student123"})
+
+        # 2. Reject out-of-range coordinates (e.g. lat > 90)
+        r_bad_coords = self.client.post(
+            reverse("api_attendance_mark"),
+            data=json.dumps({"qr_token": sess.qr_token, "lat": 999.0, "lon": 72.8777}),
+            content_type="application/json",
+        )
+        self.assertEqual(r_bad_coords.status_code, 400)
+        self.assertIn("Invalid QR token or GPS range", r_bad_coords.json()["detail"])
+
+        # 3. Reject invalid non-numeric coordinates (e.g. NaN)
+        r_nan = self.client.post(
+            reverse("api_attendance_mark"),
+            data='{"qr_token": "token123", "lat": "NaN", "lon": 72.0}',
+            content_type="application/json",
+        )
+        self.assertEqual(r_nan.status_code, 400)

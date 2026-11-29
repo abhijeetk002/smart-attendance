@@ -25,8 +25,11 @@ class LoginForm(BootstrapMixin, forms.Form):
 
 
 class RegisterForm(BootstrapMixin, forms.ModelForm):
-    password = forms.CharField(min_length=6, widget=forms.PasswordInput(attrs={"placeholder": "Min 6 characters"}))
-    role = forms.ChoiceField(choices=[(User.ROLE_STUDENT, "Student"), (User.ROLE_TEACHER, "Teacher")])
+    password = forms.CharField(min_length=8, widget=forms.PasswordInput(attrs={"placeholder": "Min 8 characters"}))
+    role = forms.ChoiceField(
+        choices=[(User.ROLE_STUDENT, "Student")],
+        help_text="Public registration is strictly for students. Faculty must be created by an administrator."
+    )
 
     class Meta:
         model = User
@@ -34,7 +37,7 @@ class RegisterForm(BootstrapMixin, forms.ModelForm):
         widgets = {
             "full_name": forms.TextInput(attrs={"placeholder": "e.g. Riya Verma"}),
             "email": forms.EmailInput(attrs={"placeholder": "riya@college.edu"}),
-            "identifier": forms.TextInput(attrs={"placeholder": "Roll / Emp ID (optional)"}),
+            "identifier": forms.TextInput(attrs={"placeholder": "Roll / Student ID (optional)"}),
             "department": forms.TextInput(attrs={"placeholder": "e.g. Computer Science"}),
         }
 
@@ -47,6 +50,12 @@ class RegisterForm(BootstrapMixin, forms.ModelForm):
         if User.objects.filter(email=email).exists():
             raise forms.ValidationError("This email is already registered.")
         return email
+
+    def clean_role(self):
+        role = self.cleaned_data.get("role")
+        if role != User.ROLE_STUDENT:
+            raise forms.ValidationError("Unauthorized role selection. Only Student accounts can be registered publicly.")
+        return User.ROLE_STUDENT
 
 
 class AdminUserCreateForm(BootstrapMixin, forms.ModelForm):
@@ -108,6 +117,18 @@ class SessionStartForm(BootstrapMixin, forms.Form):
         super().__init__(*args, **kwargs)
         self._apply_bootstrap()
 
+    def clean_lat(self):
+        lat = self.cleaned_data["lat"]
+        if not (-90.0 <= lat <= 90.0):
+            raise forms.ValidationError("Invalid latitude coordinate range (-90 to 90).")
+        return lat
+
+    def clean_lon(self):
+        lon = self.cleaned_data["lon"]
+        if not (-180.0 <= lon <= 180.0):
+            raise forms.ValidationError("Invalid longitude coordinate range (-180 to 180).")
+        return lon
+
 
 class LeaveApplyForm(BootstrapMixin, forms.ModelForm):
     class Meta:
@@ -128,8 +149,11 @@ class LeaveApplyForm(BootstrapMixin, forms.ModelForm):
         cleaned = super().clean()
         start = cleaned.get("from_date")
         end = cleaned.get("to_date")
-        if start and end and end < start:
-            raise forms.ValidationError("'To' date cannot be earlier than 'From' date.")
+        if start and end:
+            if end < start:
+                raise forms.ValidationError("'To' date cannot be earlier than 'From' date.")
+            if (end - start).days > 90:
+                raise forms.ValidationError("Leave request duration cannot exceed 90 days.")
         return cleaned
 
 
