@@ -3,6 +3,7 @@
 
 {% block content %}
 {% if not active_session %}
+  {% include "core/_ended_session_banner.html" %}
   <div class="card border-0 shadow-sm mx-auto" style="max-width: 520px;">
     <div class="card-body p-4">
       <h2 class="h6 fw-bold mb-2">Start Attendance Session</h2>
@@ -45,11 +46,16 @@
             <div id="countdown-bar" class="progress-bar" style="width: 100%;"></div>
           </div>
 
-          <div class="d-flex gap-2 justify-content-center mt-3">
+          <div class="d-flex flex-wrap gap-2 justify-content-center mt-3 align-items-center">
             <button id="btn-refresh-now" type="button" class="btn btn-outline-primary btn-sm">Rotate QR Now</button>
-            <form method="post" action="{% url 'session_end' active_session.id %}" class="d-inline">
+            <form method="post" action="{% url 'session_end' active_session.id %}" class="d-inline-flex flex-wrap gap-2 align-items-center justify-content-center">
               {% csrf_token %}
-              <button type="submit" class="btn btn-outline-danger btn-sm">End Session</button>
+              <select name="export_format" class="form-select form-select-sm w-auto" aria-label="Sheet format">
+                <option value="xlsx" selected>Excel (.xlsx)</option>
+                <option value="csv">CSV (.csv)</option>
+              </select>
+              <input type="hidden" name="auto_save" value="1">
+              <button type="submit" class="btn btn-danger btn-sm">End Session &amp; Save Sheet</button>
             </form>
           </div>
         </div>

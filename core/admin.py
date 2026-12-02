@@ -30,7 +30,7 @@ class UserAdmin(BaseUserAdmin):
 
 @admin.register(ClassSession)
 class ClassSessionAdmin(admin.ModelAdmin):
-    list_display = ["id", "subject", "teacher", "is_active", "created_at"]
+    list_display = ["id", "subject", "teacher", "is_active", "created_at", "ended_at"]
     list_filter = ["is_active", "subject"]
     search_fields = ["subject", "teacher__full_name", "teacher__email"]
 

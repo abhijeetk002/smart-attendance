@@ -8,7 +8,7 @@ from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
 from django.db import IntegrityError
 from django.db.models import Count, Q
-from django.http import JsonResponse
+from django.http import Http404, HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST
@@ -30,6 +30,12 @@ from .security import (
     record_failed_attempt,
     record_security_audit,
     reset_rate_limit,
+)
+from .sheets import (
+    build_session_sheet_data,
+    build_sheet_filename,
+    render_csv_bytes,
+    render_xlsx_bytes,
 )
 from .utils import QR_GRACE_SECONDS, haversine_m, new_qr_token, seed_demo_data
 
@@ -271,7 +277,11 @@ def admin_sessions(request):
         .annotate(attendance_count=Count("attendances"))
         .order_by("-created_at")[:100]
     )
-    return render(request, "core/admin_sessions.html", {**_admin_stats_context(), "sessions": sessions})
+    return render(
+        request,
+        "core/admin_sessions.html",
+        {**_admin_stats_context(), "sessions": sessions, "just_ended": _pop_just_ended_session(request)},
+    )
 
 
 @role_required(User.ROLE_ADMIN)
@@ -321,13 +331,36 @@ def admin_settings_audit(request):
 # =====================================================================
 #  TEACHER PORTAL
 # =====================================================================
+def _pop_just_ended_session(request):
+    """Consume once-only post-end export metadata from the user's session."""
+    payload = request.session.pop("just_ended_session", None)
+    if not isinstance(payload, dict) or not payload.get("id"):
+        return None
+    sess = ClassSession.objects.select_related("teacher").filter(pk=payload["id"]).first()
+    if not sess:
+        return None
+    if request.user.role != User.ROLE_ADMIN and sess.teacher_id != request.user.id:
+        return None
+    fmt = payload.get("format", "xlsx")
+    if fmt not in {"xlsx", "csv"}:
+        fmt = "xlsx"
+    return {
+        "session": sess,
+        "sheet_data": build_session_sheet_data(sess),
+        "auto_download": bool(payload.get("auto_download", True)),
+        "format": fmt,
+    }
+
+
 @role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
 def teacher_dashboard(request):
     cfg = SystemSetting.get_solo()
     form = SessionStartForm(request.POST or None)
 
     if request.method == "POST" and form.is_valid():
-        ClassSession.objects.filter(teacher=request.user, is_active=True).update(is_active=False)
+        ClassSession.objects.filter(teacher=request.user, is_active=True).update(
+            is_active=False, ended_at=timezone.now()
+        )
         ClassSession.objects.create(
             subject=form.cleaned_data["subject"].strip(),
             teacher=request.user,
@@ -358,6 +391,7 @@ def teacher_dashboard(request):
             "expires_in": expires_in,
             "ttl_seconds": cfg.qr_ttl_seconds,
             "max_distance_m": cfg.max_distance_m,
+            "just_ended": _pop_just_ended_session(request),
         },
     )
 
@@ -369,7 +403,11 @@ def teacher_history(request):
         .annotate(attendance_count=Count("attendances"))
         .order_by("-created_at")[:50]
     )
-    return render(request, "core/teacher_history.html", {"sessions": sessions})
+    return render(
+        request,
+        "core/teacher_history.html",
+        {"sessions": sessions, "just_ended": _pop_just_ended_session(request)},
+    )
 
 
 @role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
@@ -397,7 +435,17 @@ def session_detail(request, session_id):
         messages.error(request, "Session not found.")
         return redirect("teacher_history")
     attendees = sess.attendances.select_related("student").order_by("-marked_at")
-    return render(request, "core/session_detail.html", {"sess": sess, "attendees": attendees})
+    sheet_data = build_session_sheet_data(sess)
+    return render(
+        request,
+        "core/session_detail.html",
+        {
+            "sess": sess,
+            "attendees": attendees,
+            "sheet_data": sheet_data,
+            "just_ended": _pop_just_ended_session(request),
+        },
+    )
 
 
 @role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
@@ -408,14 +456,55 @@ def session_end(request, session_id):
         messages.error(request, "Session not found.")
         return redirect("home")
     sess.is_active = False
-    sess.save(update_fields=["is_active"])
-    messages.success(request, f"Session '{sess.subject}' ended.")
+    if not sess.ended_at:
+        sess.ended_at = timezone.now()
+    sess.save(update_fields=["is_active", "ended_at"])
+
+    export_format = request.POST.get("export_format", "xlsx").lower()
+    if export_format not in {"xlsx", "csv"}:
+        export_format = "xlsx"
+    auto_save = request.POST.get("auto_save", "1") != "0"
+
+    request.session["just_ended_session"] = {
+        "id": sess.id,
+        "auto_download": auto_save,
+        "format": export_format,
+    }
+    messages.success(request, f"Session '{sess.subject}' ended. Attendance sheet is ready to save.")
     next_url = request.POST.get("next")
     if next_url == "admin_sessions":
         return redirect("admin_sessions")
     if next_url == "teacher_history":
         return redirect("teacher_history")
+    if next_url == "session_detail":
+        return redirect("session_detail", session_id=sess.id)
     return redirect("teacher_dashboard")
+
+
+@role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
+def session_export(request, session_id):
+    sess = get_object_or_404(ClassSession.objects.select_related("teacher"), pk=session_id)
+    if request.user.role != User.ROLE_ADMIN and sess.teacher_id != request.user.id:
+        raise Http404("Session not found.")
+
+    fmt = request.GET.get("format", "xlsx").lower()
+    if fmt not in {"xlsx", "csv"}:
+        return HttpResponseBadRequest("Unsupported sheet format. Use 'xlsx' or 'csv'.")
+
+    data = build_session_sheet_data(sess)
+    if fmt == "csv":
+        content = render_csv_bytes(data)
+        content_type = "text/csv; charset=utf-8"
+        filename = build_sheet_filename(sess, "csv")
+    else:
+        content = render_xlsx_bytes(data)
+        content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        filename = build_sheet_filename(sess, "xlsx")
+
+    response = HttpResponse(content, content_type=content_type)
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)

@@ -2,30 +2,86 @@
 {% block title %}{{ sess.subject }} Attendees{% endblock %}
 
 {% block content %}
+{% include "core/_ended_session_banner.html" %}
 <div class="card border-0 shadow-sm">
   <div class="card-body">
-    <div class="d-flex justify-content-between align-items-center mb-3">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
       <div>
-        <h2 class="h5 fw-bold mb-0">{{ sess.subject }} ({{ attendees|length }} present)</h2>
-        <small class="text-muted">Teacher: {{ sess.teacher.full_name }} · {{ sess.created_at|date:"M d, Y H:i" }}</small>
+        <h2 class="h5 fw-bold mb-0">
+          {{ sess.subject }}
+          {% if sess.is_active %}<span class="badge bg-success ms-1">Live</span>{% else %}<span class="badge bg-secondary ms-1">Ended</span>{% endif %}
+        </h2>
+        <small class="text-muted">
+          Teacher: {{ sess.teacher.full_name }} · Started {{ sess.created_at|date:"M d, Y H:i" }}
+          {% if sess.ended_at %} · Ended {{ sess.ended_at|date:"M d, Y H:i" }}{% endif %}
+        </small>
       </div>
-      <a href="{% if user.role == 'admin' %}{% url 'admin_sessions' %}{% else %}{% url 'teacher_history' %}{% endif %}" class="btn btn-sm btn-outline-secondary">Back</a>
+      <div class="d-flex flex-wrap gap-2">
+        <a href="{% url 'session_export' sess.id %}?format=xlsx" class="btn btn-sm btn-success">Save Excel (.xlsx)</a>
+        <a href="{% url 'session_export' sess.id %}?format=csv" class="btn btn-sm btn-outline-success">Save CSV (.csv)</a>
+        {% if sess.is_active %}
+          <form method="post" action="{% url 'session_end' sess.id %}" class="d-inline">
+            {% csrf_token %}
+            <input type="hidden" name="next" value="session_detail">
+            <button type="submit" class="btn btn-sm btn-outline-danger">End Session</button>
+          </form>
+        {% endif %}
+        <a href="{% if user.role == 'admin' %}{% url 'admin_sessions' %}{% else %}{% url 'teacher_history' %}{% endif %}" class="btn btn-sm btn-outline-secondary">Back</a>
+      </div>
     </div>
 
-    {% for a in attendees %}
-      <div class="border-bottom py-2 d-flex justify-content-between">
-        <div>
-          <strong>{{ a.student.full_name }}</strong>
-          <div class="small text-muted">{{ a.student.email }}{% if a.student.identifier %} · {{ a.student.identifier }}{% endif %}</div>
-        </div>
-        <div class="text-end small">
-          <div>{{ a.marked_at|date:"H:i:s" }}</div>
-          <div class="text-muted">{{ a.distance_m|floatformat:1 }} m</div>
-        </div>
+    <div class="d-flex flex-wrap gap-2 mb-3">
+      <span class="badge text-bg-success">Present: {{ sheet_data.present_count }}</span>
+      <span class="badge text-bg-warning">On Leave: {{ sheet_data.leave_count }}</span>
+      <span class="badge text-bg-danger">Absent: {{ sheet_data.absent_count }}</span>
+      <span class="badge text-bg-light border">Total Students: {{ sheet_data.total_count }}</span>
+    </div>
+
+    {% if sheet_data.rows %}
+      <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0">
+          <thead class="table-light">
+            <tr>
+              <th>#</th>
+              <th>Roll No / ID</th>
+              <th>Student Name</th>
+              <th>Department</th>
+              <th>Status</th>
+              <th>Marked At</th>
+              <th class="text-end">Distance</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in sheet_data.rows %}
+              <tr>
+                <td class="text-muted">{{ row.serial }}</td>
+                <td>{{ row.identifier }}</td>
+                <td>
+                  <strong>{{ row.full_name }}</strong>
+                  <div class="small text-muted">{{ row.email }}</div>
+                </td>
+                <td>{{ row.department }}</td>
+                <td>
+                  {% if row.status == "Present" %}
+                    <span class="badge bg-success-subtle text-success-emphasis border border-success-subtle">Present</span>
+                  {% elif row.status == "On Leave" %}
+                    <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">On Leave</span>
+                  {% else %}
+                    <span class="badge bg-danger-subtle text-danger-emphasis border border-danger-subtle">Absent</span>
+                  {% endif %}
+                </td>
+                <td class="small">{{ row.marked_at }}</td>
+                <td class="text-end small">
+                  {% if row.distance_m != "-" %}{{ row.distance_m }} m{% else %}-{% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
       </div>
-    {% empty %}
-      <p class="text-muted small mb-0">No students marked attendance in this session.</p>
-    {% endfor %}
+    {% else %}
+      <p class="text-muted small mb-0">No students found for this session.</p>
+    {% endif %}
   </div>
 </div>
 {% endblock %}

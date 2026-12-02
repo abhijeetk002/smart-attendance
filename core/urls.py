@@ -28,6 +28,7 @@ urlpatterns = [
     # Shared Session / Leave Actions
     path("sessions/<int:session_id>/", views.session_detail, name="session_detail"),
     path("sessions/<int:session_id>/end/", views.session_end, name="session_end"),
+    path("sessions/<int:session_id>/export/", views.session_export, name="session_export"),
     path("leaves/<int:leave_id>/decide/", views.leave_decide, name="leave_decide"),
 
     # Student Portal

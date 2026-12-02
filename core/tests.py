@@ -1,8 +1,12 @@
+import io
 import json
+import xml.etree.ElementTree as ET
+import zipfile
 
 from django.core.cache import cache
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from .models import Attendance, AuditLog, ClassSession, LeaveRequest, SystemSetting, User
 from .utils import seed_demo_data
@@ -205,3 +209,120 @@ class SmartAttendanceDjangoTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(r_nan.status_code, 400)
+
+    def test_end_session_and_save_attendance_sheet_xlsx_and_csv(self):
+        # Create an approved leave for student@demo.com and a formula-injection test student
+        student_leave_user = User.objects.get(email="student@demo.com")
+        today = timezone.localdate()
+        LeaveRequest.objects.create(
+            student=student_leave_user,
+            subject="Operating Systems",
+            from_date=today,
+            to_date=today,
+            reason="Conference",
+            status=LeaveRequest.STATUS_APPROVED,
+        )
+        User.objects.create_user(
+            email="absent@demo.com",
+            password="password123",
+            full_name="=SUM(A1:A2)",
+            role=User.ROLE_STUDENT,
+            identifier="STU-999",
+            department="CSE",
+        )
+
+        # Teacher starts a session
+        self.client.post(reverse("login"), {"email": "teacher@demo.com", "password": "teacher123"})
+        self.client.post(
+            reverse("teacher_dashboard"),
+            {"subject": "Operating Systems", "lat": 28.6139, "lon": 77.2090},
+        )
+        sess = ClassSession.objects.get(subject="Operating Systems")
+
+        # Student1 marks attendance
+        self.client.post(reverse("logout"))
+        self.client.post(reverse("login"), {"email": "student1@demo.com", "password": "student123"})
+        r_mark = self.client.post(
+            reverse("api_attendance_mark"),
+            data=json.dumps({"qr_token": sess.qr_token, "lat": 28.6139, "lon": 77.2090}),
+            content_type="application/json",
+        )
+        self.assertEqual(r_mark.status_code, 200)
+
+        # Student cannot export attendance sheet
+        r_student_export = self.client.get(reverse("session_export", args=[sess.id]))
+        self.assertNotEqual(r_student_export.status_code, 200)
+
+        # Teacher ends the session
+        self.client.post(reverse("logout"))
+        self.client.post(reverse("login"), {"email": "teacher@demo.com", "password": "teacher123"})
+        r_end = self.client.post(
+            reverse("session_end", args=[sess.id]),
+            {"export_format": "xlsx", "auto_save": "1"},
+            follow=True,
+        )
+        self.assertEqual(r_end.status_code, 200)
+        sess.refresh_from_db()
+        self.assertFalse(sess.is_active)
+        self.assertIsNotNone(sess.ended_at)
+
+        # Post-end banner and auto-download link appear once on redirect
+        self.assertContains(r_end, "SESSION ENDED")
+        self.assertContains(r_end, f"/sessions/{sess.id}/export/?format=xlsx")
+
+        # Subsequent load does not re-trigger auto-download banner
+        r_reload = self.client.get(reverse("teacher_dashboard"))
+        self.assertNotContains(r_reload, "ended-sheet-banner")
+
+        # Export XLSX and verify ZIP + XML structure and statuses
+        r_xlsx = self.client.get(reverse("session_export", args=[sess.id]) + "?format=xlsx")
+        self.assertEqual(r_xlsx.status_code, 200)
+        self.assertEqual(
+            r_xlsx["Content-Type"],
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        self.assertIn(".xlsx", r_xlsx["Content-Disposition"])
+
+        with zipfile.ZipFile(io.BytesIO(r_xlsx.content), "r") as zf:
+            self.assertIsNone(zf.testzip())
+            sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            ET.fromstring(sheet_xml)
+            self.assertIn("Operating Systems", sheet_xml)
+            self.assertIn("Aarav Student", sheet_xml)
+            self.assertIn("Present", sheet_xml)
+            self.assertIn("On Leave", sheet_xml)
+            self.assertIn("Absent", sheet_xml)
+
+        # Export CSV and verify UTF-8 BOM, statuses, and CSV formula-injection neutralization
+        r_csv = self.client.get(reverse("session_export", args=[sess.id]) + "?format=csv")
+        self.assertEqual(r_csv.status_code, 200)
+        self.assertTrue(r_csv["Content-Type"].startswith("text/csv"))
+        self.assertIn(".csv", r_csv["Content-Disposition"])
+        csv_text = r_csv.content.decode("utf-8-sig")
+        self.assertIn("Operating Systems", csv_text)
+        self.assertIn("Aarav Student", csv_text)
+        self.assertIn("On Leave", csv_text)
+        self.assertIn("Absent", csv_text)
+        self.assertIn("'=SUM(A1:A2)", csv_text)
+
+        # Unsupported format returns 400
+        r_bad_fmt = self.client.get(reverse("session_export", args=[sess.id]) + "?format=pdf")
+        self.assertEqual(r_bad_fmt.status_code, 400)
+
+        # Another teacher cannot export this session (IDOR protection)
+        other_teacher = User.objects.create_user(
+            email="otherteacher@demo.com",
+            password="password123",
+            full_name="Other Teacher",
+            role=User.ROLE_TEACHER,
+        )
+        self.client.post(reverse("logout"))
+        self.client.post(reverse("login"), {"email": other_teacher.email, "password": "password123"})
+        r_idor = self.client.get(reverse("session_export", args=[sess.id]))
+        self.assertEqual(r_idor.status_code, 404)
+
+        # Admin can export any session
+        self.client.post(reverse("logout"))
+        self.client.post(reverse("login"), {"email": "testadmin@secure.com", "password": "adminpassword123"})
+        r_admin = self.client.get(reverse("session_export", args=[sess.id]) + "?format=xlsx")
+        self.assertEqual(r_admin.status_code, 200)
