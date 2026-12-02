@@ -34,6 +34,7 @@
       <div class="d-flex flex-wrap gap-2 align-items-center">
         {% if user.role == 'admin' %}
           <a href="{% url 'admin_dashboard' %}" class="nav-pill {% if request.resolver_match.url_name == 'admin_dashboard' %}active{% endif %}">👥 Users</a>
+          <a href="{% url 'admin_courses' %}" class="nav-pill {% if request.resolver_match.url_name == 'admin_courses' or request.resolver_match.url_name == 'admin_course_detail' %}active{% endif %}">📚 Courses</a>
           <a href="{% url 'admin_sessions' %}" class="nav-pill {% if request.resolver_match.url_name == 'admin_sessions' %}active{% endif %}">📅 Sessions</a>
           <a href="{% url 'admin_leaves' %}" class="nav-pill {% if request.resolver_match.url_name == 'admin_leaves' %}active{% endif %}">📝 Leaves</a>
           <a href="{% url 'admin_settings_audit' %}" class="nav-pill {% if request.resolver_match.url_name == 'admin_settings_audit' %}active{% endif %}">⚙️ Audit &amp; Settings</a>

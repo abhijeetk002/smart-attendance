@@ -1,3 +1,4 @@
+from django.contrib.auth import views as auth_views
 from django.urls import path
 
 from . import views
@@ -5,15 +6,40 @@ from . import views
 urlpatterns = [
     path("", views.home, name="home"),
     path("login/", views.login_view, name="login"),
-    path("register/", views.register_view, name="register"),
     path("logout/", views.logout_view, name="logout"),
     path("seed-demo/", views.seed_demo_view, name="seed_demo"),
 
+    # Self-service Password Reset
+    path(
+        "password-reset/",
+        auth_views.PasswordResetView.as_view(template_name="registration/password_reset_form.html"),
+        name="password_reset",
+    ),
+    path(
+        "password-reset/done/",
+        auth_views.PasswordResetDoneView.as_view(template_name="registration/password_reset_done.html"),
+        name="password_reset_done",
+    ),
+    path(
+        "reset/<uidb64>/<token>/",
+        auth_views.PasswordResetConfirmView.as_view(template_name="registration/password_reset_confirm.html"),
+        name="password_reset_confirm",
+    ),
+    path(
+        "reset/done/",
+        auth_views.PasswordResetCompleteView.as_view(template_name="registration/password_reset_complete.html"),
+        name="password_reset_complete",
+    ),
+
     # Admin Control Center
     path("dashboard/admin/", views.admin_dashboard, name="admin_dashboard"),
+    path("dashboard/admin/users/import/", views.admin_users_import, name="admin_users_import"),
     path("dashboard/admin/users/<int:user_id>/edit/", views.admin_user_edit, name="admin_user_edit"),
     path("dashboard/admin/users/<int:user_id>/toggle/", views.admin_user_toggle, name="admin_user_toggle"),
     path("dashboard/admin/users/<int:user_id>/delete/", views.admin_user_delete, name="admin_user_delete"),
+    path("dashboard/admin/courses/", views.admin_courses, name="admin_courses"),
+    path("dashboard/admin/courses/<int:course_id>/", views.admin_course_detail, name="admin_course_detail"),
+    path("dashboard/admin/courses/<int:course_id>/delete/", views.admin_course_delete, name="admin_course_delete"),
     path("dashboard/admin/sessions/", views.admin_sessions, name="admin_sessions"),
     path("dashboard/admin/sessions/<int:session_id>/delete/", views.admin_session_delete, name="admin_session_delete"),
     path("dashboard/admin/leaves/", views.admin_leaves, name="admin_leaves"),

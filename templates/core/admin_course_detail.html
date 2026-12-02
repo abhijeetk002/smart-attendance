@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}{{ course.code }} Roster | Admin{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <div>
+    <h2 class="h5 fw-bold mb-0">{{ course.code }} — {{ course.name }}</h2>
+    <small class="text-muted">
+      {% if course.department %}{{ course.department }}{% endif %}
+      {% if course.semester %} · {{ course.semester }}{% endif %}
+    </small>
+  </div>
+  <a href="{% url 'admin_courses' %}" class="btn btn-sm btn-outline-secondary">Back to Courses</a>
+</div>
+
+<div class="row g-3">
+  <div class="col-lg-4">
+    <div class="card border-0 shadow-sm mb-3">
+      <div class="card-body">
+        <h3 class="h6 fw-bold mb-3">Course Details</h3>
+        <form method="post">
+          {% csrf_token %}
+          <input type="hidden" name="action" value="update_course">
+          {% for field in form %}
+            <div class="mb-2">
+              {% if field.field.widget.input_type == "checkbox" %}
+                <div class="form-check">
+                  {{ field }}
+                  <label class="form-check-label small">{{ field.label }}</label>
+                </div>
+              {% else %}
+                <label class="form-label small text-muted mb-1">{{ field.label }}</label>
+                {{ field }}
+              {% endif %}
+              {% if field.errors %}<div class="text-danger small mt-1">{{ field.errors|join:", " }}</div>{% endif %}
+            </div>
+          {% endfor %}
+          <button type="submit" class="btn btn-primary btn-sm w-100 mt-2">Save Course Info</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="card border-0 shadow-sm">
+      <div class="card-body">
+        <h3 class="h6 fw-bold mb-2">Quick Enroll by Department</h3>
+        <form method="post">
+          {% csrf_token %}
+          <input type="hidden" name="action" value="enroll_department">
+          <div class="mb-2">
+            <select name="department" class="form-select form-select-sm">
+              <option value="">All Active Students</option>
+              {% for dept in departments %}
+                <option value="{{ dept }}">{{ dept }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <button type="submit" class="btn btn-outline-success btn-sm w-100">Enroll Department Students</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-8">
+    <form method="post" class="card border-0 shadow-sm">
+      {% csrf_token %}
+      <input type="hidden" name="action" value="update_roster">
+      <div class="card-body">
+        <div class="d-flex justify-content-between align-items-center mb-3">
+          <h3 class="h6 fw-bold mb-0">Faculty &amp; Student Roster</h3>
+          <button type="submit" class="btn btn-primary btn-sm">Save Roster</button>
+        </div>
+
+        <h4 class="small fw-bold text-muted text-uppercase mb-2">Assigned Faculty ({{ enrolled_teacher_ids|length }})</h4>
+        <div class="row g-2 mb-4">
+          {% for t in all_teachers %}
+            <div class="col-md-6">
+              <label class="form-check border rounded p-2 d-flex align-items-center gap-2 mb-0">
+                <input class="form-check-input ms-0" type="checkbox" name="teachers" value="{{ t.id }}" {% if t.id in enrolled_teacher_ids %}checked{% endif %}>
+                <span class="small">
+                  <strong>{{ t.full_name }}</strong>
+                  <span class="d-block text-muted">{{ t.email }}</span>
+                </span>
+              </label>
+            </div>
+          {% empty %}
+            <p class="small text-muted">No faculty accounts found.</p>
+          {% endfor %}
+        </div>
+
+        <div class="d-flex justify-content-between align-items-center mb-2">
+          <h4 class="small fw-bold text-muted text-uppercase mb-0">Enrolled Students ({{ enrolled_student_ids|length }})</h4>
+          <input id="student-roster-filter" type="text" class="form-control form-control-sm w-auto" placeholder="Filter students…">
+        </div>
+        <div class="border rounded p-2" style="max-height: 360px; overflow-y: auto;">
+          {% for s in all_students %}
+            <label class="form-check border-bottom py-1 d-flex align-items-center gap-2 mb-0 roster-student-item">
+              <input class="form-check-input ms-0" type="checkbox" name="students" value="{{ s.id }}" {% if s.id in enrolled_student_ids %}checked{% endif %}>
+              <span class="small">
+                <strong>{{ s.full_name }}</strong>
+                {% if s.identifier %}<span class="text-muted">({{ s.identifier }})</span>{% endif %}
+                <span class="text-muted"> · {{ s.email }}{% if s.department %} · {{ s.department }}{% endif %}</span>
+              </span>
+            </label>
+          {% empty %}
+            <p class="small text-muted mb-0">No active student accounts found.</p>
+          {% endfor %}
+        </div>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+  const filterInput = document.getElementById("student-roster-filter");
+  if (filterInput) {
+    filterInput.addEventListener("input", () => {
+      const q = filterInput.value.trim().toLowerCase();
+      document.querySelectorAll(".roster-student-item").forEach((el) => {
+        el.classList.toggle("d-none", q && !el.textContent.toLowerCase().includes(q));
+      });
+    });
+  }
+</script>
+{% endblock %}

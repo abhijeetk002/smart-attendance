@@ -4,11 +4,12 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from django.core.cache import cache
-from django.test import TestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client, TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import Attendance, AuditLog, ClassSession, LeaveRequest, SystemSetting, User
+from .models import Attendance, AuditLog, ClassSession, Course, LeaveRequest, SystemSetting, User
 from .utils import seed_demo_data
 
 
@@ -131,31 +132,19 @@ class SmartAttendanceDjangoTests(TestCase):
         leave.refresh_from_db()
         self.assertEqual(leave.status, LeaveRequest.STATUS_APPROVED)
 
-    def test_public_register_blocks_admin(self):
+    def test_public_register_removed(self):
+        self.assertEqual(self.client.get("/register/").status_code, 404)
         resp = self.client.post(
-            reverse("register"),
+            "/register/",
             {
                 "full_name": "Evil User",
                 "email": "evil@demo.com",
                 "password": "password123",
-                "role": "admin",
+                "role": "student",
             },
         )
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 404)
         self.assertFalse(User.objects.filter(email="evil@demo.com").exists())
-
-        # Also verify attempting to self-register as Teacher is rejected
-        resp_teacher = self.client.post(
-            reverse("register"),
-            {
-                "full_name": "Fake Teacher",
-                "email": "fake.teacher@demo.com",
-                "password": "password123",
-                "role": "teacher",
-            },
-        )
-        self.assertEqual(resp_teacher.status_code, 200)
-        self.assertFalse(User.objects.filter(email="fake.teacher@demo.com").exists())
 
     def test_login_brute_force_rate_limiting(self):
         # 5 consecutive failed logins should be allowed to fail normally
@@ -326,3 +315,194 @@ class SmartAttendanceDjangoTests(TestCase):
         self.client.post(reverse("login"), {"email": "testadmin@secure.com", "password": "adminpassword123"})
         r_admin = self.client.get(reverse("session_export", args=[sess.id]) + "?format=xlsx")
         self.assertEqual(r_admin.status_code, 200)
+
+    def test_campus_courses_enrollment_scoping_and_sheet_isolation(self):
+        teacher = User.objects.get(email="teacher@demo.com")
+        enrolled_student = User.objects.get(email="student1@demo.com")
+        unenrolled_student = User.objects.get(email="student@demo.com")
+
+        # Admin creates a course and assigns teacher + 1 enrolled student
+        self.client.post(reverse("login"), {"email": "testadmin@secure.com", "password": "adminpassword123"})
+        r_create = self.client.post(
+            reverse("admin_courses"),
+            {
+                "code": "cs-401",
+                "name": "Distributed Systems",
+                "department": "Computer Science",
+                "semester": "Sem 7",
+                "is_active": True,
+            },
+        )
+        course = Course.objects.get(code="CS-401")
+        self.assertRedirects(r_create, reverse("admin_course_detail", args=[course.id]))
+
+        self.client.post(
+            reverse("admin_course_detail", args=[course.id]),
+            {
+                "action": "update_roster",
+                "teachers": [teacher.id],
+                "students": [enrolled_student.id],
+            },
+        )
+        self.assertIn(enrolled_student, course.students.all())
+        self.assertNotIn(unenrolled_student, course.students.all())
+
+        # Teacher starts session linked to CS-401
+        self.client.post(reverse("logout"))
+        self.client.post(reverse("login"), {"email": "teacher@demo.com", "password": "teacher123"})
+        r_start = self.client.post(
+            reverse("teacher_dashboard"),
+            {"course": course.id, "subject": "", "lat": 28.6139, "lon": 77.2090},
+        )
+        self.assertRedirects(r_start, reverse("teacher_dashboard"))
+        sess = ClassSession.objects.get(course=course)
+        self.assertEqual(sess.subject, "Distributed Systems")
+
+        # Unenrolled student is blocked from marking attendance
+        c_other = Client()
+        c_other.post(reverse("login"), {"email": unenrolled_student.email, "password": "student123"})
+        r_not_enrolled = c_other.post(
+            reverse("api_attendance_mark"),
+            data=json.dumps({"qr_token": sess.qr_token, "lat": 28.6139, "lon": 77.2090}),
+            content_type="application/json",
+        )
+        self.assertEqual(r_not_enrolled.status_code, 400)
+        self.assertIn("not enrolled", r_not_enrolled.json()["detail"].lower())
+
+        # Enrolled student marks attendance successfully
+        c_enrolled = Client()
+        c_enrolled.post(reverse("login"), {"email": enrolled_student.email, "password": "student123"})
+        r_ok = c_enrolled.post(
+            reverse("api_attendance_mark"),
+            data=json.dumps({"qr_token": sess.qr_token, "lat": 28.6139, "lon": 77.2090}),
+            content_type="application/json",
+        )
+        self.assertEqual(r_ok.status_code, 200)
+
+        # Enrolled student's attendance page shows course-scoped stats
+        r_att = c_enrolled.get(reverse("student_attendance"))
+        self.assertContains(r_att, "CS-401 - Distributed Systems")
+
+        # Exported CSV only includes enrolled students (not unenrolled student@demo.com)
+        r_csv = self.client.get(reverse("session_export", args=[sess.id]) + "?format=csv")
+        csv_text = r_csv.content.decode("utf-8-sig")
+        self.assertIn("Aarav Student", csv_text)
+        self.assertNotIn("Demo Student", csv_text)
+
+    def test_overlapping_qr_token_and_device_lock(self):
+        # Teacher starts session & rotates QR token
+        self.client.post(reverse("login"), {"email": "teacher@demo.com", "password": "teacher123"})
+        self.client.post(
+            reverse("teacher_dashboard"),
+            {"subject": "Networks", "lat": 28.6139, "lon": 77.2090},
+        )
+        sess = ClassSession.objects.get(subject="Networks")
+        first_token = sess.qr_token
+
+        r_ref = self.client.post(reverse("api_session_refresh", args=[sess.id]))
+        self.assertEqual(r_ref.status_code, 200)
+        sess.refresh_from_db()
+        self.assertNotEqual(sess.qr_token, first_token)
+        self.assertEqual(sess.prev_qr_token, first_token)
+
+        # Student1 submits first_token during the 15s overlap window (simulating slow GPS fix)
+        c_phone = Client()
+        c_phone.post(reverse("login"), {"email": "student1@demo.com", "password": "student123"})
+        c_phone.get(reverse("student_dashboard"))  # acquires signed att_device cookie
+        r_mark1 = c_phone.post(
+            reverse("api_attendance_mark"),
+            data=json.dumps({"qr_token": first_token, "lat": 28.6139, "lon": 77.2090}),
+            content_type="application/json",
+        )
+        self.assertEqual(r_mark1.status_code, 200)
+
+        # Switching to friend's account on the SAME browser/device is blocked by device lock
+        c_phone.post(reverse("logout"))
+        c_phone.post(reverse("login"), {"email": "student@demo.com", "password": "student123"})
+        r_proxy = c_phone.post(
+            reverse("api_attendance_mark"),
+            data=json.dumps({"qr_token": sess.qr_token, "lat": 28.6139, "lon": 77.2090}),
+            content_type="application/json",
+        )
+        self.assertEqual(r_proxy.status_code, 400)
+        self.assertTrue(AuditLog.objects.filter(session=sess, reason="device_duplicate").exists())
+
+        # Friend using their OWN device/client succeeds
+        c_friend_phone = Client()
+        c_friend_phone.post(reverse("login"), {"email": "student@demo.com", "password": "student123"})
+        r_mark2 = c_friend_phone.post(
+            reverse("api_attendance_mark"),
+            data=json.dumps({"qr_token": sess.qr_token, "lat": 28.6139, "lon": 77.2090}),
+            content_type="application/json",
+        )
+        self.assertEqual(r_mark2.status_code, 200)
+
+    def test_shared_campus_wifi_login_and_scoped_teacher_audit(self):
+        # 5 wrong passwords for userA@demo.com from shared campus IP should NOT lock out student1@demo.com
+        for _ in range(5):
+            self.client.post(
+                reverse("login"),
+                {"email": "usera@demo.com", "password": "wrong"},
+                REMOTE_ADDR="203.0.113.50",
+            )
+        r_other_student = self.client.post(
+            reverse("login"),
+            {"email": "student1@demo.com", "password": "student123"},
+            REMOTE_ADDR="203.0.113.50",
+        )
+        self.assertRedirects(r_other_student, reverse("student_dashboard"))
+
+        # Scoped teacher_audit: Teacher B should not see Teacher A's session audit logs
+        teacher_b = User.objects.create_user(
+            email="teacherb@demo.com",
+            password="password123",
+            full_name="Teacher B",
+            role=User.ROLE_TEACHER,
+        )
+        teacher_a = User.objects.get(email="teacher@demo.com")
+        sess_a = ClassSession.objects.create(
+            subject="Private Algo",
+            teacher=teacher_a,
+            lat=28.61,
+            lon=77.20,
+            qr_token="tok-a",
+            qr_expires_at=timezone.now(),
+        )
+        AuditLog.objects.create(
+            student_name="Aarav Student",
+            session=sess_a,
+            subject="Private Algo",
+            success=True,
+            reason="ok",
+            student_lat=28.61,
+            student_lon=77.20,
+        )
+        c_tb = Client()
+        c_tb.post(reverse("login"), {"email": teacher_b.email, "password": "password123"})
+        r_audit = c_tb.get(reverse("teacher_audit"))
+        self.assertNotContains(r_audit, "Private Algo")
+
+    def test_bulk_csv_import_and_password_reset_views(self):
+        self.client.post(reverse("login"), {"email": "testadmin@secure.com", "password": "adminpassword123"})
+        csv_bytes = (
+            "full_name,email,role,identifier,department,password\n"
+            "Neha Patel,neha@college.edu,student,CS-101,CSE,Pass1234!\n"
+            "Dr. Rao,rao@college.edu,teacher,TCH-90,ECE,\n"
+            "Duplicate Student,student1@demo.com,student,DUP,CSE,\n"
+        ).encode("utf-8")
+        upload = SimpleUploadedFile("users.csv", csv_bytes, content_type="text/csv")
+        r_imp = self.client.post(
+            reverse("admin_users_import"),
+            {"csv_file": upload, "default_password": "DefaultPass99"},
+            follow=True,
+        )
+        self.assertEqual(r_imp.status_code, 200)
+        self.assertTrue(User.objects.filter(email="neha@college.edu", role=User.ROLE_STUDENT).exists())
+        self.assertTrue(User.objects.filter(email="rao@college.edu", role=User.ROLE_TEACHER).exists())
+        self.assertContains(r_imp, "2 users created, 1 skipped")
+
+        # Password reset page renders and accepts POST
+        self.client.post(reverse("logout"))
+        self.assertEqual(self.client.get(reverse("password_reset")).status_code, 200)
+        r_reset = self.client.post(reverse("password_reset"), {"email": "neha@college.edu"})
+        self.assertRedirects(r_reset, reverse("password_reset_done"))

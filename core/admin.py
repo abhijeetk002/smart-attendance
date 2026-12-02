@@ -1,7 +1,7 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
-from .models import Attendance, AuditLog, ClassSession, LeaveRequest, SystemSetting, User
+from .models import Attendance, AuditLog, ClassSession, Course, LeaveRequest, SystemSetting, User
 
 
 @admin.register(User)
@@ -28,11 +28,19 @@ class UserAdmin(BaseUserAdmin):
     )
 
 
+@admin.register(Course)
+class CourseAdmin(admin.ModelAdmin):
+    list_display = ["code", "name", "department", "semester", "is_active"]
+    list_filter = ["is_active", "department", "semester"]
+    search_fields = ["code", "name", "department"]
+    filter_horizontal = ["teachers", "students"]
+
+
 @admin.register(ClassSession)
 class ClassSessionAdmin(admin.ModelAdmin):
-    list_display = ["id", "subject", "teacher", "is_active", "created_at", "ended_at"]
-    list_filter = ["is_active", "subject"]
-    search_fields = ["subject", "teacher__full_name", "teacher__email"]
+    list_display = ["id", "subject", "course", "teacher", "is_active", "created_at", "ended_at"]
+    list_filter = ["is_active", "subject", "course"]
+    search_fields = ["subject", "course__code", "course__name", "teacher__full_name", "teacher__email"]
 
 
 @admin.register(Attendance)
@@ -58,4 +66,4 @@ class AuditLogAdmin(admin.ModelAdmin):
 
 @admin.register(SystemSetting)
 class SystemSettingAdmin(admin.ModelAdmin):
-    list_display = ["max_distance_m", "qr_ttl_seconds"]
+    list_display = ["max_distance_m", "qr_ttl_seconds", "enforce_device_lock"]

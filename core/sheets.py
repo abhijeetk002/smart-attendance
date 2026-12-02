@@ -53,19 +53,33 @@ def build_session_sheet_data(sess: ClassSession) -> SessionSheetData:
     attended_by_student_id = {att.student_id: att for att in attendances}
 
     session_date = timezone.localtime(sess.created_at).date()
+    leave_subject_q = Q(subject__iexact=sess.subject) | Q(subject__iexact="all")
+    if sess.course_id:
+        leave_subject_q |= Q(subject__iexact=sess.course.code) | Q(subject__iexact=sess.course.name)
+
     approved_leave_ids = set(
         LeaveRequest.objects.filter(
             status=LeaveRequest.STATUS_APPROVED,
             from_date__lte=session_date,
             to_date__gte=session_date,
         )
-        .filter(Q(subject__iexact=sess.subject) | Q(subject__iexact="all"))
+        .filter(leave_subject_q)
         .values_list("student_id", flat=True)
     )
 
-    active_students = list(
-        User.objects.filter(role=User.ROLE_STUDENT, is_active=True).order_by("identifier", "full_name")
-    )
+    if sess.course_id:
+        enrolled_qs = sess.course.students.filter(role=User.ROLE_STUDENT, is_active=True).order_by(
+            "identifier", "full_name"
+        )
+        active_students = list(enrolled_qs)
+        if not active_students:
+            active_students = list(
+                User.objects.filter(role=User.ROLE_STUDENT, is_active=True).order_by("identifier", "full_name")
+            )
+    else:
+        active_students = list(
+            User.objects.filter(role=User.ROLE_STUDENT, is_active=True).order_by("identifier", "full_name")
+        )
 
     raw_rows: list[tuple[str, str, str, str, str, str, float | str]] = []
 
@@ -161,7 +175,8 @@ def render_csv_bytes(data: SessionSheetData) -> bytes:
     writer = csv.writer(buf)
     sess = data.session
 
-    writer.writerow(["Attendance Sheet", _sanitize_csv_cell(sess.subject)])
+    course_label = f"{sess.course.code} - {sess.course.name}" if sess.course_id else sess.subject
+    writer.writerow(["Attendance Sheet", _sanitize_csv_cell(course_label)])
     writer.writerow(["Session ID", sess.id, "Status", "Live" if sess.is_active else "Ended"])
     writer.writerow(
         [
@@ -248,9 +263,10 @@ def render_xlsx_bytes(data: SessionSheetData) -> bytes:
     """Render session attendance sheet as a valid OpenXML (.xlsx) workbook."""
     sess = data.session
 
+    course_label = f"{sess.course.code} - {sess.course.name}" if sess.course_id else sess.subject
     rows_xml: list[str] = []
     # Row 1: Title
-    rows_xml.append(_row_xml(1, [(f"Attendance Sheet - {sess.subject}", 1)]))
+    rows_xml.append(_row_xml(1, [(f"Attendance Sheet - {course_label}", 1)]))
     # Row 2..5: Session metadata
     rows_xml.append(
         _row_xml(
@@ -258,8 +274,8 @@ def render_xlsx_bytes(data: SessionSheetData) -> bytes:
             [
                 ("Session ID", 2),
                 (sess.id, 3),
-                ("Subject", 2),
-                (sess.subject, 3),
+                ("Course / Subject", 2),
+                (course_label, 3),
                 ("Status", 2),
                 ("Live" if sess.is_active else "Ended", 3),
             ],

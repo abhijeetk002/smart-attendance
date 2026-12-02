@@ -1,12 +1,16 @@
+import csv
+import hashlib
+import io
 import json
 import math
+import secrets
 from datetime import timedelta
 
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
 from django.http import Http404, HttpResponse, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -17,13 +21,14 @@ from .decorators import role_required
 from .forms import (
     AdminUserCreateForm,
     AdminUserEditForm,
+    BulkUserImportForm,
+    CourseForm,
     LeaveApplyForm,
     LoginForm,
-    RegisterForm,
     SessionStartForm,
     SystemSettingForm,
 )
-from .models import Attendance, AuditLog, ClassSession, LeaveRequest, SystemSetting, User
+from .models import Attendance, AuditLog, ClassSession, Course, LeaveRequest, SystemSetting, User
 from .security import (
     get_client_ip,
     is_rate_limited,
@@ -68,12 +73,14 @@ def login_view(request):
         email = form.cleaned_data["email"].strip().lower()
         password = form.cleaned_data["password"]
 
-        # 1. Check brute force rate limits (max 5 failed attempts per 5 minutes)
-        ip_blocked, ip_wait = is_rate_limited(f"login_fail_ip:{ip}", limit=5, window_seconds=300)
+        # 1. Check brute force rate limits without locking out shared campus Wi-Fi IPs:
+        #    5 attempts / 5 min per account or (IP + account), 100 / 5 min per IP.
+        ip_blocked, ip_wait = is_rate_limited(f"login_fail_ip:{ip}", limit=100, window_seconds=300)
+        pair_blocked, pair_wait = is_rate_limited(f"login_fail_ip_email:{ip}:{email}", limit=5, window_seconds=300)
         email_blocked, email_wait = is_rate_limited(f"login_fail_email:{email}", limit=5, window_seconds=300)
 
-        if ip_blocked or email_blocked:
-            wait_sec = max(ip_wait, email_wait)
+        if ip_blocked or pair_blocked or email_blocked:
+            wait_sec = max(ip_wait, pair_wait, email_wait)
             record_security_audit(
                 request,
                 reason="login_rate_limited",
@@ -95,14 +102,15 @@ def login_view(request):
         else:
             user = authenticate(request, username=email, password=password)
             if user is not None:
-                # Reset rate limits upon valid credentials
-                reset_rate_limit(f"login_fail_ip:{ip}")
+                # Reset per-email rate limits upon valid credentials
+                reset_rate_limit(f"login_fail_ip_email:{ip}:{email}")
                 reset_rate_limit(f"login_fail_email:{email}")
                 login(request, user)
                 return _redirect_by_role(user)
 
-            # Record failed login attempt for both IP and target email
+            # Record failed login attempt
             record_failed_attempt(f"login_fail_ip:{ip}", window_seconds=300)
+            record_failed_attempt(f"login_fail_ip_email:{ip}:{email}", window_seconds=300)
             record_failed_attempt(f"login_fail_email:{email}", window_seconds=300)
             record_security_audit(
                 request,
@@ -114,28 +122,6 @@ def login_view(request):
             messages.error(request, "Invalid email or password.")
 
     return render(request, "core/login.html", {"form": form})
-
-
-def register_view(request):
-    if request.user.is_authenticated:
-        return _redirect_by_role(request.user)
-
-    form = RegisterForm(request.POST or None)
-    if request.method == "POST" and form.is_valid():
-        user = form.save(commit=False)
-        user.email = form.cleaned_data["email"]
-        user.set_password(form.cleaned_data["password"])
-        # Explicit privilege separation: self-registered users are strictly Students
-        user.role = User.ROLE_STUDENT
-        user.is_staff = False
-        user.is_superuser = False
-        user.is_active = True
-        user.save()
-        login(request, user)
-        messages.success(request, f"Welcome, {user.full_name}! Account created.")
-        return _redirect_by_role(user)
-
-    return render(request, "core/register.html", {"form": form})
 
 
 @require_POST
@@ -166,6 +152,7 @@ def _admin_stats_context():
         "stat_students": User.objects.filter(role=User.ROLE_STUDENT).count(),
         "stat_teachers": User.objects.filter(role=User.ROLE_TEACHER).count(),
         "stat_admins": User.objects.filter(role=User.ROLE_ADMIN).count(),
+        "stat_courses": Course.objects.filter(is_active=True).count(),
         "stat_live_sessions": ClassSession.objects.filter(is_active=True).count(),
         "stat_attendance": Attendance.objects.count(),
         "stat_pending_leaves": LeaveRequest.objects.filter(status=LeaveRequest.STATUS_PENDING).count(),
@@ -208,11 +195,80 @@ def admin_dashboard(request):
     context = {
         **_admin_stats_context(),
         "create_form": create_form,
+        "import_form": BulkUserImportForm(),
         "users": users_qs,
         "role_filter": role_filter,
         "search_q": search_q,
     }
     return render(request, "core/admin_dashboard.html", context)
+
+
+@role_required(User.ROLE_ADMIN)
+@require_POST
+def admin_users_import(request):
+    form = BulkUserImportForm(request.POST, request.FILES)
+    if not form.is_valid():
+        messages.error(request, "Please upload a valid CSV file.")
+        return redirect("admin_dashboard")
+
+    uploaded = form.cleaned_data["csv_file"]
+    default_pw = (form.cleaned_data.get("default_password") or "Campus@123").strip()
+    if len(default_pw) < 6:
+        default_pw = "Campus@123"
+
+    try:
+        raw_text = uploaded.read().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        messages.error(request, "CSV file must be UTF-8 encoded.")
+        return redirect("admin_dashboard")
+
+    reader = csv.DictReader(io.StringIO(raw_text))
+    if not reader.fieldnames:
+        messages.error(request, "CSV file is empty or missing headers.")
+        return redirect("admin_dashboard")
+
+    normalized_headers = {h.strip().lower() for h in reader.fieldnames if h}
+    if not {"full_name", "email"}.issubset(normalized_headers):
+        messages.error(request, "CSV must contain at least 'full_name' and 'email' columns.")
+        return redirect("admin_dashboard")
+
+    created_count = 0
+    skipped_count = 0
+    existing_emails = set(User.objects.values_list("email", flat=True))
+
+    with transaction.atomic():
+        for raw_row in reader:
+            row = {(k or "").strip().lower(): (v or "").strip() for k, v in raw_row.items()}
+            email = row.get("email", "").lower()
+            full_name = row.get("full_name", "")
+            if not email or "@" not in email or not full_name:
+                skipped_count += 1
+                continue
+            if email in existing_emails:
+                skipped_count += 1
+                continue
+
+            role_val = row.get("role", User.ROLE_STUDENT).lower()
+            if role_val not in {User.ROLE_STUDENT, User.ROLE_TEACHER}:
+                role_val = User.ROLE_STUDENT
+
+            pw = row.get("password", "")
+            if len(pw) < 6:
+                pw = default_pw
+
+            User.objects.create_user(
+                email=email,
+                password=pw,
+                full_name=full_name[:100],
+                role=role_val,
+                identifier=row.get("identifier", "")[:50],
+                department=row.get("department", "")[:100],
+            )
+            existing_emails.add(email)
+            created_count += 1
+
+    messages.success(request, f"Bulk import complete: {created_count} users created, {skipped_count} skipped.")
+    return redirect("admin_dashboard")
 
 
 @role_required(User.ROLE_ADMIN)
@@ -268,6 +324,86 @@ def admin_user_delete(request, user_id):
         target.delete()
         messages.success(request, f"Deleted user {name}.")
     return redirect("admin_dashboard")
+
+
+@role_required(User.ROLE_ADMIN)
+def admin_courses(request):
+    form = CourseForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        course = form.save()
+        messages.success(request, f"Created course {course.code} - {course.name}.")
+        return redirect("admin_course_detail", course_id=course.id)
+
+    courses = Course.objects.annotate(
+        teachers_count=Count("teachers", distinct=True),
+        students_count=Count("students", distinct=True),
+        sessions_count=Count("sessions", distinct=True),
+    )
+    return render(
+        request,
+        "core/admin_courses.html",
+        {**_admin_stats_context(), "form": form, "courses": courses},
+    )
+
+
+@role_required(User.ROLE_ADMIN)
+def admin_course_detail(request, course_id):
+    course = get_object_or_404(Course, pk=course_id)
+    form = CourseForm(request.POST if request.POST.get("action") == "update_course" else None, instance=course)
+
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "update_course" and form.is_valid():
+            form.save()
+            messages.success(request, f"Updated course {course.code}.")
+            return redirect("admin_course_detail", course_id=course.id)
+        if action == "update_roster":
+            teacher_ids = request.POST.getlist("teachers")
+            student_ids = request.POST.getlist("students")
+            course.teachers.set(User.objects.filter(role__in=[User.ROLE_TEACHER, User.ROLE_ADMIN], pk__in=teacher_ids))
+            course.students.set(User.objects.filter(role=User.ROLE_STUDENT, pk__in=student_ids))
+            messages.success(request, f"Updated faculty and student roster for {course.code}.")
+            return redirect("admin_course_detail", course_id=course.id)
+        if action == "enroll_department":
+            dept = request.POST.get("department", "").strip()
+            qs = User.objects.filter(role=User.ROLE_STUDENT, is_active=True)
+            if dept:
+                qs = qs.filter(department__iexact=dept)
+            count = qs.count()
+            course.students.add(*qs)
+            messages.success(request, f"Enrolled {count} active students into {course.code}.")
+            return redirect("admin_course_detail", course_id=course.id)
+
+    all_teachers = User.objects.filter(role__in=[User.ROLE_TEACHER, User.ROLE_ADMIN], is_active=True).order_by(
+        "full_name"
+    )
+    all_students = User.objects.filter(role=User.ROLE_STUDENT, is_active=True).order_by("department", "identifier", "full_name")
+    departments = sorted({s.department.strip() for s in all_students if s.department.strip()})
+
+    return render(
+        request,
+        "core/admin_course_detail.html",
+        {
+            **_admin_stats_context(),
+            "course": course,
+            "form": form,
+            "all_teachers": all_teachers,
+            "all_students": all_students,
+            "enrolled_teacher_ids": set(course.teachers.values_list("id", flat=True)),
+            "enrolled_student_ids": set(course.students.values_list("id", flat=True)),
+            "departments": departments,
+        },
+    )
+
+
+@role_required(User.ROLE_ADMIN)
+@require_POST
+def admin_course_delete(request, course_id):
+    course = get_object_or_404(Course, pk=course_id)
+    label = str(course)
+    course.delete()
+    messages.success(request, f"Deleted course '{label}'.")
+    return redirect("admin_courses")
 
 
 @role_required(User.ROLE_ADMIN)
@@ -355,13 +491,14 @@ def _pop_just_ended_session(request):
 @role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
 def teacher_dashboard(request):
     cfg = SystemSetting.get_solo()
-    form = SessionStartForm(request.POST or None)
+    form = SessionStartForm(request.POST or None, user=request.user)
 
     if request.method == "POST" and form.is_valid():
         ClassSession.objects.filter(teacher=request.user, is_active=True).update(
             is_active=False, ended_at=timezone.now()
         )
         ClassSession.objects.create(
+            course=form.cleaned_data.get("course"),
             subject=form.cleaned_data["subject"].strip(),
             teacher=request.user,
             lat=form.cleaned_data["lat"],
@@ -373,13 +510,11 @@ def teacher_dashboard(request):
         messages.success(request, "Live attendance session started.")
         return redirect("teacher_dashboard")
 
-    active_session = ClassSession.objects.filter(teacher=request.user, is_active=True).first()
+    active_session = ClassSession.objects.filter(teacher=request.user, is_active=True).select_related("course").first()
     expires_in = 0
     if active_session:
         if timezone.now() >= active_session.qr_expires_at:
-            active_session.qr_token = new_qr_token()
-            active_session.qr_expires_at = timezone.now() + timedelta(seconds=cfg.qr_ttl_seconds)
-            active_session.save(update_fields=["qr_token", "qr_expires_at"])
+            active_session.rotate_qr(new_qr_token(), cfg.qr_ttl_seconds)
         expires_in = max(0, int((active_session.qr_expires_at - timezone.now()).total_seconds()))
 
     return render(
@@ -422,7 +557,10 @@ def teacher_leaves(request):
 @role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
 def teacher_audit(request):
     failed_only = request.GET.get("failed") == "1"
-    qs = AuditLog.objects.all()
+    if request.user.role == User.ROLE_ADMIN:
+        qs = AuditLog.objects.all()
+    else:
+        qs = AuditLog.objects.filter(session__teacher=request.user)
     if failed_only:
         qs = qs.filter(success=False)
     return render(request, "core/teacher_audit.html", {"logs": qs[:100], "failed_only": failed_only})
@@ -507,16 +645,27 @@ def session_export(request, session_id):
     return response
 
 
+def _teacher_authorized_subjects(user: User) -> set[str]:
+    session_subjects = {
+        s.strip().lower() for s in ClassSession.objects.filter(teacher=user).values_list("subject", flat=True)
+    }
+    course_subjects = set()
+    for code, name in user.courses_teaching.values_list("code", "name"):
+        if code:
+            course_subjects.add(code.strip().lower())
+        if name:
+            course_subjects.add(name.strip().lower())
+    return session_subjects | course_subjects
+
+
 @role_required(User.ROLE_TEACHER, User.ROLE_ADMIN)
 @require_POST
 def leave_decide(request, leave_id):
     leave = get_object_or_404(LeaveRequest, pk=leave_id)
 
-    # Authorization verification: Teachers may only approve leaves for their own subjects (or 'All')
+    # Authorization verification: Teachers may only approve leaves for their own subjects/courses (or 'All')
     if request.user.role == User.ROLE_TEACHER:
-        teacher_subjects = {
-            s.strip().lower() for s in ClassSession.objects.filter(teacher=request.user).values_list("subject", flat=True)
-        }
+        teacher_subjects = _teacher_authorized_subjects(request.user)
         if leave.subject.strip().lower() != "all" and leave.subject.strip().lower() not in teacher_subjects:
             messages.error(request, "You are only authorized to decide leaves for subjects you teach.")
             return redirect("teacher_leaves")
@@ -534,30 +683,79 @@ def leave_decide(request, leave_id):
 # =====================================================================
 #  STUDENT PORTAL
 # =====================================================================
+_DEVICE_COOKIE_NAME = "att_device"
+_DEVICE_COOKIE_SALT = "att-device-v1"
+
+
+def _set_device_cookie(response, token: str):
+    response.set_signed_cookie(
+        _DEVICE_COOKIE_NAME,
+        token,
+        salt=_DEVICE_COOKIE_SALT,
+        max_age=365 * 86400,
+        httponly=True,
+        samesite="Lax",
+        secure=not settings.DEBUG,
+    )
+
+
 @role_required(User.ROLE_STUDENT)
 def student_dashboard(request):
     cfg = SystemSetting.get_solo()
-    return render(request, "core/student_dashboard.html", {"max_distance_m": cfg.max_distance_m})
+    resp = render(request, "core/student_dashboard.html", {"max_distance_m": cfg.max_distance_m})
+    if not request.get_signed_cookie(_DEVICE_COOKIE_NAME, default=None, salt=_DEVICE_COOKIE_SALT):
+        _set_device_cookie(resp, secrets.token_urlsafe(16))
+    return resp
 
 
 @role_required(User.ROLE_STUDENT)
 def student_attendance(request):
-    totals = dict(ClassSession.objects.values_list("subject").annotate(cnt=Count("id")))
-    attended = dict(
-        Attendance.objects.filter(student=request.user)
-        .values_list("session__subject")
-        .annotate(cnt=Count("id"))
-    )
+    enrolled_courses = list(request.user.courses_enrolled.filter(is_active=True).order_by("code", "name"))
     subjects = []
-    for subject, total in sorted(totals.items()):
-        got = attended.get(subject, 0)
-        pct = round(got * 100 / total, 1) if total else 0
-        subjects.append({"subject": subject, "total": total, "attended": got, "percentage": pct, "low": pct < 75})
 
-    all_total = sum(totals.values())
-    all_got = sum(attended.values())
+    if enrolled_courses:
+        course_ids = [c.id for c in enrolled_courses]
+        totals_by_course = dict(
+            ClassSession.objects.filter(course_id__in=course_ids).values_list("course_id").annotate(cnt=Count("id"))
+        )
+        attended_by_course = dict(
+            Attendance.objects.filter(student=request.user, session__course_id__in=course_ids)
+            .values_list("session__course_id")
+            .annotate(cnt=Count("id"))
+        )
+        all_total = 0
+        all_got = 0
+        for c in enrolled_courses:
+            total = totals_by_course.get(c.id, 0)
+            got = attended_by_course.get(c.id, 0)
+            pct = round(got * 100 / total, 1) if total else 0
+            subjects.append(
+                {
+                    "subject": f"{c.code} - {c.name}",
+                    "total": total,
+                    "attended": got,
+                    "percentage": pct,
+                    "low": total > 0 and pct < 75,
+                }
+            )
+            all_total += total
+            all_got += got
+    else:
+        totals = dict(ClassSession.objects.values_list("subject").annotate(cnt=Count("id")))
+        attended = dict(
+            Attendance.objects.filter(student=request.user)
+            .values_list("session__subject")
+            .annotate(cnt=Count("id"))
+        )
+        for subject, total in sorted(totals.items()):
+            got = attended.get(subject, 0)
+            pct = round(got * 100 / total, 1) if total else 0
+            subjects.append({"subject": subject, "total": total, "attended": got, "percentage": pct, "low": pct < 75})
+        all_total = sum(totals.values())
+        all_got = sum(attended.values())
+
     overall = round(all_got * 100 / all_total, 1) if all_total else 0
-    recent = Attendance.objects.filter(student=request.user).select_related("session", "session__teacher")[:20]
+    recent = Attendance.objects.filter(student=request.user).select_related("session", "session__teacher", "session__course")[:20]
 
     return render(
         request,
@@ -599,9 +797,7 @@ def api_session_refresh(request, session_id):
         return JsonResponse({"detail": "Session already ended"}, status=400)
 
     cfg = SystemSetting.get_solo()
-    sess.qr_token = new_qr_token()
-    sess.qr_expires_at = timezone.now() + timedelta(seconds=cfg.qr_ttl_seconds)
-    sess.save(update_fields=["qr_token", "qr_expires_at"])
+    sess.rotate_qr(new_qr_token(), cfg.qr_ttl_seconds)
     return JsonResponse({"qr_token": sess.qr_token, "expires_in": cfg.qr_ttl_seconds, "ttl": cfg.qr_ttl_seconds})
 
 
@@ -657,7 +853,12 @@ def api_attendance_mark(request):
         return JsonResponse({"detail": "Invalid QR token or GPS range."}, status=400)
 
     cfg = SystemSetting.get_solo()
-    sess = ClassSession.objects.filter(qr_token=token).first()
+    now = timezone.now()
+    used_prev = False
+    sess = ClassSession.objects.select_related("course").filter(qr_token=token).first()
+    if not sess:
+        sess = ClassSession.objects.select_related("course").filter(prev_qr_token=token).first()
+        used_prev = sess is not None
 
     def reject(code: str, msg: str, session_obj=None, dist=None):
         AuditLog.objects.create(
@@ -678,11 +879,33 @@ def api_attendance_mark(request):
         return reject("invalid_token", "Invalid QR code or token.")
     if not sess.is_active:
         return reject("session_closed", "This session has ended.", sess)
-    if timezone.now() > sess.qr_expires_at + timedelta(seconds=QR_GRACE_SECONDS):
+    if used_prev:
+        if not sess.prev_qr_expires_at or now > sess.prev_qr_expires_at + timedelta(seconds=QR_GRACE_SECONDS):
+            return reject("expired_token", "QR expired. Scan the latest code on the screen.", sess)
+    elif now > sess.qr_expires_at + timedelta(seconds=QR_GRACE_SECONDS):
         return reject("expired_token", "QR expired. Scan the latest code on the screen.", sess)
+
+    if sess.course_id and sess.course.students.exists():
+        if not sess.course.students.filter(pk=request.user.pk).exists():
+            return reject("not_enrolled", f"You are not enrolled in {sess.course.code} ({sess.course.name}).", sess)
 
     if Attendance.objects.filter(session=sess, student=request.user).exists():
         return reject("already_marked", "You already marked attendance for this session.", sess)
+
+    dev_cookie = request.get_signed_cookie(_DEVICE_COOKIE_NAME, default=None, salt=_DEVICE_COOKIE_SALT)
+    issue_cookie = None
+    if not dev_cookie:
+        dev_cookie = secrets.token_urlsafe(16)
+        issue_cookie = dev_cookie
+    device_hash = hashlib.sha256(dev_cookie.encode("utf-8")).hexdigest()
+
+    if cfg.enforce_device_lock and not issue_cookie:
+        if Attendance.objects.filter(session=sess, device_hash=device_hash).exclude(student=request.user).exists():
+            return reject(
+                "device_duplicate",
+                "This browser/device already marked attendance for another student in this session.",
+                sess,
+            )
 
     dist = haversine_m(sess.lat, sess.lon, lat, lon)
     if dist > cfg.max_distance_m:
@@ -694,7 +917,7 @@ def api_attendance_mark(request):
         )
 
     try:
-        Attendance.objects.create(session=sess, student=request.user, distance_m=dist)
+        Attendance.objects.create(session=sess, student=request.user, distance_m=dist, device_hash=device_hash)
     except IntegrityError:
         return reject("already_marked", "You already marked attendance for this session.", sess)
 
@@ -710,7 +933,10 @@ def api_attendance_mark(request):
         student_lat=lat,
         student_lon=lon,
     )
-    return JsonResponse({"message": f"Attendance marked for {sess.subject}", "distance_m": round(dist, 1)})
+    resp = JsonResponse({"message": f"Attendance marked for {sess.subject}", "distance_m": round(dist, 1)})
+    if issue_cookie:
+        _set_device_cookie(resp, issue_cookie)
+    return resp
 
 
 # ── PWA offline fallback view ─────────────────────────────────────────────────

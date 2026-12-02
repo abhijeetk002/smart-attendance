@@ -11,6 +11,10 @@
       <form id="start-session-form" method="post">
         {% csrf_token %}
         <div class="mb-3">
+          <label class="form-label small text-muted mb-1">{{ form.course.label }} (optional)</label>
+          {{ form.course }}
+        </div>
+        <div class="mb-3">
           <label class="form-label small text-muted mb-1">{{ form.subject.label }}</label>
           {{ form.subject }}
           {{ form.lat }}
@@ -85,6 +89,18 @@
   const form = document.getElementById("start-session-form");
   const btn = document.getElementById("btn-start-session");
   const errBox = document.getElementById("gps-error");
+  const courseSel = document.getElementById("id_course");
+  const subjectInput = document.getElementById("id_subject");
+
+  if (courseSel && subjectInput) {
+    courseSel.addEventListener("change", () => {
+      const opt = courseSel.options[courseSel.selectedIndex];
+      if (courseSel.value && opt) {
+        const parts = opt.text.split(" - ");
+        subjectInput.value = parts.length > 1 ? parts.slice(1).join(" - ") : opt.text;
+      }
+    });
+  }
 
   form.addEventListener("submit", (e) => {
     if (document.getElementById("id_lat").value && document.getElementById("id_lon").value) return;

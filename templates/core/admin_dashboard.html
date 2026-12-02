@@ -32,6 +32,24 @@
         </form>
       </div>
     </div>
+
+    <div class="card border-0 shadow-sm mt-3">
+      <div class="card-body">
+        <h2 class="h6 fw-bold mb-1">📥 Bulk Import Users (CSV)</h2>
+        <p class="small text-muted mb-2">Columns: <code>full_name, email, role, identifier, department, password</code></p>
+        <form method="post" action="{% url 'admin_users_import' %}" enctype="multipart/form-data">
+          {% csrf_token %}
+          {% for field in import_form %}
+            <div class="mb-2">
+              <label class="form-label small text-muted mb-1">{{ field.label }}</label>
+              {{ field }}
+              {% if field.help_text %}<div class="form-text small">{{ field.help_text }}</div>{% endif %}
+            </div>
+          {% endfor %}
+          <button type="submit" class="btn btn-outline-primary btn-sm w-100 fw-semibold">Upload &amp; Import CSV</button>
+        </form>
+      </div>
+    </div>
   </div>
 
   <!-- MANAGE EXISTING STUDENTS & TEACHERS -->

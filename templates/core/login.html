@@ -6,15 +6,13 @@
   <div class="text-center mb-4">
     <div class="logo-badge mx-auto mb-2">📍</div>
     <h1 class="h4 fw-bold mb-1">Smart Attendance</h1>
-    <p class="text-muted small mb-0">Django QR + GPS Attendance Platform</p>
+    <p class="text-muted small mb-0">Attendance Platform by Abhijeet</p>
   </div>
 
   <div class="card border-0 shadow-sm">
     <div class="card-body p-4">
-      <div class="btn-group w-100 mb-3">
-        <a href="{% url 'login' %}" class="btn btn-primary">Login</a>
-        <a href="{% url 'register' %}" class="btn btn-outline-primary">Register</a>
-      </div>
+      <h2 class="h6 fw-bold mb-1">Sign In</h2>
+      <p class="small text-muted mb-3">Use the account credentials provided by your institution administrator.</p>
 
       <form method="post">
         {% csrf_token %}
@@ -26,6 +24,9 @@
           </div>
         {% endfor %}
         <button type="submit" class="btn btn-primary w-100 fw-semibold">Sign In</button>
+        <div class="text-center mt-2">
+          <a href="{% url 'password_reset' %}" class="small text-decoration-none">Forgot password?</a>
+        </div>
       </form>
     </div>
   </div>
@@ -33,24 +34,10 @@
   <div class="card border-0 shadow-sm mt-3">
     <div class="card-body small">
       <div class="d-flex justify-content-between align-items-center mb-2">
-        <span class="fw-bold text-muted">Test Accounts (tap to fill)</span>
       </div>
       <div class="d-flex flex-wrap gap-2">
-        <button type="button" class="btn btn-sm btn-outline-primary demo-fill" data-email="teacher@demo.com" data-pass="teacher123">👩‍🏫 Demo Teacher</button>
-        <button type="button" class="btn btn-sm btn-outline-secondary demo-fill" data-email="student@demo.com" data-pass="student123">🎓 Demo Student</button>
-      </div>
     </div>
   </div>
 </div>
 {% endblock %}
 
-{% block extra_js %}
-<script>
-  document.querySelectorAll(".demo-fill").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.getElementById("id_email").value = btn.dataset.email;
-      document.getElementById("id_password").value = btn.dataset.pass;
-    });
-  });
-</script>
-{% endblock %}
