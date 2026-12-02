@@ -5,6 +5,7 @@ import zipfile
 
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.test import Client, TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -506,3 +507,30 @@ class SmartAttendanceDjangoTests(TestCase):
         self.assertEqual(self.client.get(reverse("password_reset")).status_code, 200)
         r_reset = self.client.post(reverse("password_reset"), {"email": "neha@college.edu"})
         self.assertRedirects(r_reset, reverse("password_reset_done"))
+
+    def test_create_admin_does_not_overwrite_renamed_users(self):
+        # Create primary admin and rename it + rename demo student + create second admin
+        call_command("create_admin")
+        primary = User.objects.get(email="abhijeet95799@gmail.com")
+        primary.full_name = "Principal Abhijeet"
+        primary.save()
+
+        demo_st = User.objects.get(email="student@demo.com")
+        demo_st.full_name = "Abhijeet Khandave"
+        demo_st.save()
+
+        second_admin = User.objects.create_superuser(
+            email="co.admin@college.edu",
+            password="AdminPass123!",
+            full_name="Co Admin",
+            role=User.ROLE_ADMIN,
+        )
+
+        # Running create_admin again (e.g., on redeploy) must preserve all edits and roles
+        call_command("create_admin")
+        primary.refresh_from_db()
+        demo_st.refresh_from_db()
+        second_admin.refresh_from_db()
+        self.assertEqual(primary.full_name, "Principal Abhijeet")
+        self.assertEqual(demo_st.full_name, "Abhijeet Khandave")
+        self.assertEqual(second_admin.role, User.ROLE_ADMIN)
